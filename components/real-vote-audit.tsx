@@ -263,9 +263,15 @@ export function RealVoteAudit({ votes, studyId, isDemo = false }: { votes: Audit
                     <td className="px-3 py-2">{count.format(row.excluded)}</td>
                     <td className="px-3 py-2">{percent(row.positive,row.included)}</td>
                     <td className="px-3 py-2">
-                      {row.seconds === seconds ? <span className="font-semibold text-indigo-700 dark:text-indigo-300">Active</span> : (
-                        <button type="button" className={button} onClick={()=>setSettings(old=>({...old,seconds:row.seconds}))} aria-label={`Apply ${row.seconds.toFixed(1)} second threshold`}>Apply</button>
-                      )}
+                      <button
+                        type="button"
+                        className={button + (row.seconds === seconds ? " text-indigo-700 dark:text-indigo-300" : "")}
+                        aria-label={`Apply ${row.seconds.toFixed(1)} second threshold`}
+                        aria-pressed={row.seconds === seconds}
+                        onClick={()=>setSettings(old=>old.seconds===row.seconds?old:{...old,seconds:row.seconds})}
+                      >
+                        {row.seconds === seconds ? "Active" : "Apply"}
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -330,7 +336,7 @@ export function RealVoteAudit({ votes, studyId, isDemo = false }: { votes: Audit
                 const opacity=count===0 ? 0.12 : 0.2+0.8*(count/maxBubble);
                 return <g key={s.id+rating}>
                   <rect x={x} y={y} width={cellWidth} height={rowH-24} rx="6" fill={color} fillOpacity={opacity} stroke={color} strokeOpacity=".5">
-                    <title>{s.label} · {rating}: {count} included votes</title>
+                    <title>{`${s.label} · ${rating}: ${count} included votes`}</title>
                   </rect>
                   <text x={x+cellWidth/2} y={y+(rowH-24)/2+5} textAnchor="middle" fontSize="13" fontWeight="700" fill={count===0?"#475569":"white"}>{count}</text>
                 </g>;
