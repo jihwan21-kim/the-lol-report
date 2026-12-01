@@ -1,15 +1,35 @@
 "use client";
 
-import { useMemo, useState } from "react";
+import { type ChangeEvent, useMemo, useRef, useState } from "react";
+import {
+  type AuditVote,
+  compareResponseThresholds,
+  countNearbyVotes,
+  createAuditSnapshot,
+  defaultAuditSettings,
+  getExclusionReasons,
+  isFast,
+  isPositive,
+  restoreAuditSnapshot,
+} from "@/utils/vote-audit";
 
-export type AuditVote = { id:number; user:string; caption:string; value:string; timeMs:number|null; at:string };
-type Vote = AuditVote & { reasons:string[] };
+export type { AuditVote } from "@/utils/vote-audit";
+
 type ParticipantRisk = { user:string; total:number; fast:number; fastShare:number; maxBurst:number; dominantShare:number; reasons:string[] };
-const isPositive = (v:AuditVote) => ["funny","very funny","up","vote up","1"].includes(v.value.toLowerCase());
-const voteDirection = (v:AuditVote) => isPositive(v) ? "Vote Up" : "Vote Down";
 const percent = (n:number,d:number) => d ? (n/d*100).toFixed(1)+"%" : "N/A";
 const csvCell = (v:string|number|null) => '"' + String(v ?? "").replace(/"/g,'""') + '"';
 const button = "rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800";
+const ratings = ["Vote Up", "Vote Down"];
+const count = new Intl.NumberFormat("en-US");
+
+function downloadFile(contents: string, filename: string, type: string) {
+  const url = URL.createObjectURL(new Blob([contents], { type }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
 const comparisonColumns = [
   { key: "humor", label: "Humor" },
   { key: "original", label: "Original funny %" },
@@ -23,51 +43,42 @@ const comparisonColumns = [
 ] as const;
 type ComparisonSortKey = (typeof comparisonColumns)[number]["key"];
 
-export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}) {
+export function RealVoteAudit({ votes, studyId, isDemo = false }: { votes: AuditVote[]; studyId: number; isDemo?: boolean }) {
   const [tab,setTab] = useState<"charts"|"participants"|"review"|"overview">("charts");
   const [chartPage,setChartPage] = useState(0);
-  const [seconds,setSeconds] = useState(1);
-  const [burst,setBurst] = useState(8);
-  const [removeBurst,setRemoveBurst] = useState(false);
-  const [excluded,setExcluded] = useState<number[]>([]);
-  const [excludedUsers,setExcludedUsers] = useState<string[]>([]);
+  const [settings, setSettings] = useState(defaultAuditSettings);
+  const { seconds, burst, removeBurst, excludedVotes, excludedUsers } = settings;
+  const importInput = useRef<HTMLInputElement>(null);
+  const [fileBusy, setFileBusy] = useState(false);
+  const [fileStatus, setFileStatus] = useState<{ message: string; error?: boolean }>();
   const [participantFilter,setParticipantFilter] = useState<"flagged"|"all">("flagged");
   const [query,setQuery] = useState("");
   const [page,setPage] = useState(0);
   const [reviewFilter,setReviewFilter] = useState<"flagged"|"all"|"excluded">("flagged");
   const [comparisonSort,setComparisonSort] = useState<{key:ComparisonSortKey; direction:"asc"|"desc"}>({key:"humor",direction:"asc"});
-  const manual = useMemo(()=>new Set(excluded),[excluded]);
-  const analyzed = useMemo<Vote[]>(()=>{
-    const byUser=new Map<string,number[]>();
-    for(const v of votes) {
-      const t=Date.parse(v.at);
-      if(!Number.isFinite(t)) continue;
-      byUser.set(v.user,[...(byUser.get(v.user)??[]),t]);
-    }
-    return votes.map(v=>{
-      const t=Date.parse(v.at);
-      const frequency=Number.isFinite(t) ? (byUser.get(v.user)??[]).filter(x=>Math.abs(x-t)<=30000).length : 0;
-      const reasons=[
-        ...(v.timeMs!==null && v.timeMs>=0 && v.timeMs<seconds*1000 ? ["Fast response"]:[]),
-        ...(frequency>=burst ? ["High frequency"]:[])
-      ];
-      return {...v,reasons};
-    });
-  },[votes,seconds,burst]);
+  const manual = useMemo(() => new Set(excludedVotes), [excludedVotes]);
+  const excludedUserIds = useMemo(() => new Set(excludedUsers), [excludedUsers]);
+  const timedVotes = useMemo(() => countNearbyVotes(votes), [votes]);
+  const analyzed = useMemo(() => timedVotes.map(vote => {
+    const reasons: string[] = [];
+    if (isFast(vote, seconds)) reasons.push(`Response time ${((vote.timeMs ?? 0) / 1000).toFixed(3)} s · below ${seconds.toFixed(1)} s`);
+    if (vote.nearbyVotes >= burst) reasons.push(`${vote.nearbyVotes} votes within 30 s either side · cutoff ${burst}`);
+    return { ...vote, reasons };
+  }), [timedVotes, seconds, burst]);
   const flagged=analyzed.filter(v=>v.reasons.length>0);
   // A participant is a review candidate when they exhibit sustained fast votes,
   // a 60-second voting burst, or nearly identical vote directions.
   // No participant is automatically excluded from the study.
   const participants=useMemo<ParticipantRisk[]>(()=>{
-    const groups=new Map<string,Vote[]>();
-    for(const vote of analyzed) {
+    const groups=new Map<string,AuditVote[]>();
+    for(const vote of votes) {
       const rows=groups.get(vote.user)??[];
       rows.push(vote);
       groups.set(vote.user,rows);
     }
     return Array.from(groups,([user,rows])=>{
       const total=rows.length;
-      const fast=rows.filter(v=>v.timeMs!==null && v.timeMs>=0 && v.timeMs<seconds*1000).length;
+      const fast=rows.filter(v=>isFast(v, seconds)).length;
       const fastShare=total ? fast/total : 0;
       const positive=rows.filter(isPositive).length;
       const dominantShare=total ? Math.max(positive,total-positive)/total : 0;
@@ -78,22 +89,34 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
         maxBurst=Math.max(maxBurst,end-start+1);
       }
       const reasons=[
-        ...(total>=5 && seconds>0 && fastShare>=0.6 ? ["≥60% fast votes"]:[]),
-        ...(maxBurst>=burst ? ["High-frequency burst"]:[]),
-        ...(total>=8 && dominantShare>=0.9 ? ["≥90% same vote direction"]:[])
+        ...(total>=5 && seconds>0 && fastShare>=0.6 ? [`${fast}/${total} votes below ${seconds.toFixed(1)} s · cutoff 60% (min. 5 votes)`]:[]),
+        ...(maxBurst>=burst ? [`${maxBurst} votes in 60 s · cutoff ${burst}`]:[]),
+        ...(total>=8 && dominantShare>=0.9 ? [`${Math.max(positive,total-positive)}/${total} votes in one direction · cutoff 90% (min. 8 votes)`]:[])
       ];
       return {user,total,fast,fastShare,maxBurst,dominantShare,reasons};
     }).sort((a,b)=>b.reasons.length-a.reasons.length||b.total-a.total||a.user.localeCompare(b.user));
-  },[analyzed,seconds,burst]);
+  },[votes,seconds,burst]);
   const flaggedParticipants=participants.filter(p=>p.reasons.length>0);
-  const effectiveExcluded=useMemo(()=>new Set([...excluded,...analyzed.filter(v=>
-    (v.timeMs!==null && v.timeMs>=0 && v.timeMs<seconds*1000) ||
-    (removeBurst && v.reasons.includes("High frequency"))
-  ).map(v=>v.id),...analyzed.filter(v=>excludedUsers.includes(v.user)).map(v=>v.id)]),[excluded,analyzed,seconds,removeBurst,excludedUsers]);
-  const included=analyzed.filter(v=>!effectiveExcluded.has(v.id));
+  const effectiveExcluded = useMemo(() => {
+    const exclusions = new Map<number, string[]>();
+    for (const vote of timedVotes) {
+      const reasons = getExclusionReasons(vote, settings, manual, excludedUserIds);
+      if (reasons.length) exclusions.set(vote.id, reasons);
+    }
+    return exclusions;
+  }, [timedVotes, settings, manual, excludedUserIds]);
+  const included=useMemo(()=>analyzed.filter(v=>!effectiveExcluded.has(v.id)),[analyzed,effectiveExcluded]);
+  const thresholdComparison = useMemo(
+    () => compareResponseThresholds(timedVotes, settings, manual, excludedUserIds),
+    [timedVotes, settings, manual, excludedUserIds],
+  );
   const stats=useMemo(()=>{
-    const groups=new Map<string,Vote[]>();
-    for(const v of analyzed) groups.set(v.caption,[...(groups.get(v.caption)??[]),v]);
+    const groups=new Map<string,typeof analyzed>();
+    for(const vote of analyzed) {
+      const rows = groups.get(vote.caption) ?? [];
+      rows.push(vote);
+      groups.set(vote.caption, rows);
+    }
     const base=Array.from(groups,([id,rows],index)=>{
       const kept=rows.filter(v=>!effectiveExcluded.has(v.id));
       const before=100*rows.filter(isPositive).length/rows.length;
@@ -134,8 +157,15 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
       return comparison || Number(a.label.slice(6))-Number(b.label.slice(6));
     });
   },[stats,comparisonSort]);
-  const ratings = ["Vote Up","Vote Down"];
-  const bubbleCounts = useMemo(()=>stats.map(s=>ratings.map(rating=>included.filter(v=>v.caption===s.id && voteDirection(v)===rating).length)),[stats,included]);
+  const bubbleCounts = useMemo(() => {
+    const counts = new Map<string, [number, number]>();
+    for (const vote of included) {
+      const row = counts.get(vote.caption) ?? [0, 0];
+      row[isPositive(vote) ? 0 : 1]++;
+      counts.set(vote.caption, row);
+    }
+    return stats.map(s => counts.get(s.id) ?? [0, 0]);
+  }, [stats, included]);
   const maxBubble = Math.max(1,...bubbleCounts.flat());
   const chartPageSize=20;
   const chartPageCount=Math.max(1,Math.ceil(stats.length/chartPageSize));
@@ -146,11 +176,41 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
   const overallBefore=percent(analyzed.filter(isPositive).length,analyzed.length);
   const overallAfter=percent(included.filter(isPositive).length,included.length);
   const exportCsv=()=>{
-    const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants"];
-    const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length].map(csvCell).join(","));
-    const url=URL.createObjectURL(new Blob([[header.join(","),...lines].join("\r\n")],{type:"text/csv;charset=utf-8"}));
-    const link=document.createElement("a");link.href=url;link.download=`study-${studyId}-humor-comparison.csv`;link.click();URL.revokeObjectURL(url);
+    const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants","high_frequency_threshold","manual_vote_exclusions"];
+    const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length,burst,excludedVotes.length].map(csvCell).join(","));
+    downloadFile([header.join(","),...lines].join("\r\n"), `study-${studyId}-humor-comparison.csv`, "text/csv;charset=utf-8");
   };
+  async function exportSettings() {
+    setFileBusy(true);
+    setFileStatus(undefined);
+    try {
+      const snapshot = await createAuditSnapshot({ studyId, isDemo }, votes, settings);
+      downloadFile(JSON.stringify(snapshot, null, 2), `${isDemo ? "demo" : `study-${studyId}`}-vote-audit.json`, "application/json");
+      setFileStatus({ message: "Preview settings exported." });
+    } catch {
+      setFileStatus({ message: "Could not export preview settings. Try again.", error: true });
+    } finally {
+      setFileBusy(false);
+    }
+  }
+
+  async function importSettings(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    setFileBusy(true);
+    setFileStatus(undefined);
+    try {
+      const restored = await restoreAuditSnapshot(await file.text(), { studyId, isDemo }, votes);
+      setSettings(restored);
+      setPage(0);
+      setFileStatus({ message: "Preview settings restored." });
+    } catch (error) {
+      setFileStatus({ message: error instanceof Error ? error.message : "Could not restore preview settings.", error: true });
+    } finally {
+      setFileBusy(false);
+    }
+  }
   const filtered=analyzed.filter(v=>{
     if(reviewFilter==="flagged" && !v.reasons.length) return false;
     if(reviewFilter==="excluded" && !effectiveExcluded.has(v.id)) return false;
@@ -170,7 +230,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     <div className="mx-auto max-w-7xl space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div><p className="text-xs font-semibold uppercase tracking-widest text-indigo-600">Humor Study Analytics / Study {studyId}</p><h1 className="mt-1 text-3xl font-bold tracking-tight">Humor rating analysis</h1><p className="mt-1 text-sm text-slate-500">Detect suspicious voting patterns, review participants, and compare study results before and after filtering.</p></div>
-        <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800">{studyId===1?"SYNTHETIC TEST DATA":"Research study"}</span>
+        <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800">{isDemo?"SYNTHETIC TEST DATA":"Research study"}</span>
       </header>
       <nav className="flex flex-wrap gap-2 border-b border-slate-200 pb-3 dark:border-slate-800" aria-label="Dashboard sections">
         {([["charts","Charts & comparison"],["participants","Review participants"],["review","Review votes"],["overview","Overview"]] as const).map(([id,label])=><button key={id} onClick={()=>setTab(id)} aria-current={tab===id?"page":undefined} className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${tab===id?"bg-indigo-600 text-white":"bg-white text-slate-600 dark:bg-slate-900 dark:text-slate-300"}`}>{label}</button>)}
@@ -179,12 +239,54 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
       {tab==="charts" && <>
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Exclude votes faster than</h2><p className="text-sm text-slate-500">Move the slider. Preview changes instantly; participant exclusions can be controlled in Review participants.</p></div><strong className="rounded-xl bg-indigo-50 px-4 py-2 text-2xl tabular-nums text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">{seconds.toFixed(1)} s</strong></div>
-          <input aria-label="Minimum response time in seconds" type="range" min="0" max="5" step="0.1" value={seconds} onChange={e=>setSeconds(Number(e.target.value))} className="mt-5 w-full cursor-pointer accent-indigo-600"/>
-          <div className="mt-1 flex justify-between text-xs text-slate-500"><span>0 s (keep all)</span><span>2.5 s</span><span>5 s</span></div>
-          <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={removeBurst} onChange={e=>setRemoveBurst(e.target.checked)} className="h-4 w-4 accent-indigo-600"/>Also exclude high-frequency votes (≥ {burst} votes / 60 s)</label>
+          <input aria-label="Minimum response time in seconds" type="range" min="0" max="5" step="0.1" value={seconds} onChange={e=>setSettings(old=>({...old,seconds:Number(e.target.value)}))} className="mt-5 w-full cursor-pointer accent-indigo-600"/>
+          <div className="mt-1 flex justify-between text-xs text-slate-500"><span>0 s (time filter off)</span><span>2.5 s</span><span>5 s</span></div>
+          <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={removeBurst} onChange={e=>setSettings(old=>({...old,removeBurst:e.target.checked}))} className="h-4 w-4 accent-indigo-600"/>Also exclude high-frequency votes (≥ {burst} votes by the same participant within 30 s either side)</label>
           <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {([["Total votes",votes.length],["Flagged participants",flaggedParticipants.length],["Excluded participants",excludedUsers.length],["Excluded votes",effectiveExcluded.size],["Original funny rate",overallBefore],["Filtered funny rate",overallAfter]] as const).map(([label,value])=><div key={label} className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-2xl font-semibold tabular-nums">{value}</p></div>)}
           </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6" aria-labelledby="threshold-comparison">
+          <h2 className="text-lg font-semibold" id="threshold-comparison">Compare response-time thresholds</h2>
+          <p className="mt-1 text-sm text-slate-500">Each row uses your other current exclusions. Apply a threshold to inspect its effect on individual humor ratings and rankings below.</p>
+          <div className="mt-3 overflow-x-auto">
+            <table className="w-full min-w-[540px] text-left text-sm" aria-labelledby="threshold-comparison">
+              <thead className="bg-slate-50 dark:bg-slate-800">
+                <tr>{["Threshold", "Votes included", "Votes excluded", "Filtered funny rate", "Preview"].map(label=><th className="px-3 py-2 font-semibold" scope="col" key={label}>{label}</th>)}</tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 tabular-nums dark:divide-slate-800">
+                {thresholdComparison.map(row => (
+                  <tr key={row.seconds} className={row.seconds === seconds ? "bg-indigo-50 dark:bg-indigo-950/50" : ""}>
+                    <th scope="row" className="px-3 py-2 font-medium">{row.seconds.toFixed(1)} s</th>
+                    <td className="px-3 py-2">{count.format(row.included)}</td>
+                    <td className="px-3 py-2">{count.format(row.excluded)}</td>
+                    <td className="px-3 py-2">{percent(row.positive,row.included)}</td>
+                    <td className="px-3 py-2">
+                      {row.seconds === seconds ? <span className="font-semibold text-indigo-700 dark:text-indigo-300">Active</span> : (
+                        <button type="button" className={button} onClick={()=>setSettings(old=>({...old,seconds:row.seconds}))} aria-label={`Apply ${row.seconds.toFixed(1)} second threshold`}>Apply</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold">Save or restore a preview</h2>
+              <p className="mt-1 max-w-2xl text-sm text-slate-500">Export the thresholds and selected exclusions. Import the JSON file to restore those settings on the same study and vote data.</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={button} disabled={fileBusy} onClick={exportSettings}>Export settings</button>
+              <button type="button" className={button} disabled={fileBusy} onClick={()=>importInput.current?.click()}>Import settings</button>
+              <input ref={importInput} type="file" accept=".json,application/json" hidden onChange={importSettings}/>
+            </div>
+          </div>
+          {fileStatus && <p role={fileStatus.error?"alert":"status"} className={`mt-3 text-sm ${fileStatus.error?"text-rose-700 dark:text-rose-300":"text-emerald-700 dark:text-emerald-300"}`}>{fileStatus.message}</p>}
         </section>
 
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
@@ -236,14 +338,14 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
               <text x={width/2} y={height-7} textAnchor="middle" fontSize="13" fontWeight="600" fill="currentColor">Humor number</text>
             </svg>
           </div> : <p className="py-16 text-center text-sm text-slate-500">No vote ratings available.</p>}
-          <p className="mt-2 text-xs text-slate-500">Showing 20 humors per page so vote counts stay readable. Color intensity uses one shared scale across the full study. For Study 1, synthetic six-level ratings are grouped into Up (funny/very funny) and Down (all other ratings); original stored records are unchanged.</p>
+          <p className="mt-2 text-xs text-slate-500">Color intensity uses one shared scale across the full study. {isDemo && "Synthetic votes are grouped into Up (funny) and Down (not funny)."}</p>
         </section>
 
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
           <div className="mb-4">
             <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">At a glance</p>
             <h2 className="mt-1 text-lg font-semibold">Biggest ranking changes after filtering</h2>
-            <p className="mt-1 text-sm text-slate-500">Compare each humor's original rank with its filtered rank. Up means it moved closer to #1; down means it moved lower.</p>
+            <p className="mt-1 text-sm text-slate-500">Compare each humor&apos;s original rank with its filtered rank. Up means it moved closer to #1; down means it moved lower.</p>
           </div>
           <div className="grid gap-4 md:grid-cols-2">
             {[
@@ -284,7 +386,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
           <div><h2 className="text-lg font-semibold">Suspicious participant detection</h2>
             <p className="mt-1 max-w-3xl text-sm text-slate-500">Flag participants with at least 60% responses faster than the time threshold (minimum 5 votes), at least {burst} votes within 60 seconds, or at least 90% of votes in one direction (minimum 8 votes). These are review signals, not proof of misconduct.</p>
           </div>
-          <div className="flex flex-wrap gap-2"><button className={button} disabled={!flaggedParticipants.length} onClick={()=>setExcludedUsers(old=>Array.from(new Set([...old,...flaggedParticipants.map(p=>p.user)])))}>Exclude flagged participants</button><button className={button} disabled={!excludedUsers.length} onClick={()=>setExcludedUsers([])}>Restore participants</button></div>
+          <div className="flex flex-wrap gap-2"><button className={button} disabled={!flaggedParticipants.length} onClick={()=>setSettings(old=>({...old,excludedUsers:[...new Set([...old.excludedUsers,...flaggedParticipants.map(p=>p.user)])]}))}>Exclude flagged participants</button><button className={button} disabled={!excludedUsers.length} onClick={()=>setSettings(old=>({...old,excludedUsers:[]}))}>Restore participants</button></div>
         </div>
         <div className="flex flex-wrap items-center gap-3 border-y border-slate-100 p-4 dark:border-slate-800">
           <button className={button+(participantFilter==="flagged"?" bg-indigo-50 text-indigo-700":"")} onClick={()=>setParticipantFilter("flagged")}>Flagged ({flaggedParticipants.length})</button>
@@ -292,28 +394,51 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
           <span className="ml-auto text-sm text-slate-500">{excludedUsers.length} participants excluded; original study records unchanged</span>
         </div>
         <div className="overflow-x-auto"><table className="w-full min-w-[920px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{["Participant","Votes","Fast votes","Max in 60 s","Same-direction votes","Detection reasons","Exclude participant"].map(h=><th key={h} className="px-3 py-3">{h}</th>)}</tr></thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{participants.filter(p=>participantFilter==="all"||p.reasons.length).map(p=><tr key={p.user} className={excludedUsers.includes(p.user)?"bg-amber-50/60 dark:bg-amber-900/10":""}>
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{participants.filter(p=>participantFilter==="all"||p.reasons.length).map(p=><tr key={p.user} className={excludedUserIds.has(p.user)?"bg-amber-50/60 dark:bg-amber-900/10":""}>
             <td className="px-3 py-3 font-mono text-xs" title={p.user}>{p.user.length>18?p.user.slice(0,14)+"…":p.user}</td>
             <td className="px-3 py-3">{p.total}</td><td className="px-3 py-3">{p.fast} ({(100*p.fastShare).toFixed(0)}%)</td>
             <td className="px-3 py-3">{p.maxBurst}</td><td className="px-3 py-3">{(100*p.dominantShare).toFixed(0)}%</td>
-            <td className="px-3 py-3 text-amber-700 dark:text-amber-300">{p.reasons.join("; ")||"No rule triggered"}</td>
-            <td className="px-3 py-3"><label className="flex items-center gap-2"><input aria-label={"Exclude participant "+p.user} type="checkbox" checked={excludedUsers.includes(p.user)} onChange={e=>setExcludedUsers(old=>e.target.checked?[...old,p.user]:old.filter(id=>id!==p.user))}/>Exclude all votes</label></td>
+            <td className="px-3 py-3 text-amber-700 dark:text-amber-300">{p.reasons.length ? p.reasons.map(reason=><div key={reason}>{reason}</div>) : "No rule triggered"}</td>
+            <td className="px-3 py-3"><label className="flex items-center gap-2"><input aria-label={"Exclude participant "+p.user} type="checkbox" checked={excludedUserIds.has(p.user)} onChange={e=>setSettings(old=>({...old,excludedUsers:e.target.checked?[...old.excludedUsers,p.user]:old.excludedUsers.filter(id=>id!==p.user)}))}/>Exclude all votes</label></td>
           </tr>)}</tbody></table></div>
         {participantFilter==="flagged"&&!flaggedParticipants.length&&<p className="p-8 text-center text-sm text-slate-500">No participants meet the current detection rules. Adjust the time or frequency thresholds in Charts or Overview.</p>}
       </section>}
 
       {tab==="review" && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3 p-5"><div><h2 className="text-lg font-semibold">Review individual votes</h2><p className="text-sm text-slate-500">Manually excluded votes also update the charts.</p></div><button className={button} onClick={()=>setExcluded([])}>Reset manual exclusions</button></div>
+        <div className="flex flex-wrap items-center justify-between gap-3 p-5"><div><h2 className="text-lg font-semibold">Review individual votes</h2><p className="text-sm text-slate-500">A vote stays excluded while any listed exclusion reason applies.</p></div><button className={button} disabled={!excludedVotes.length} onClick={()=>setSettings(old=>({...old,excludedVotes:[]}))}>Reset manual exclusions</button></div>
         <div className="flex flex-wrap gap-3 border-y border-slate-100 p-4 dark:border-slate-800">
           {(["flagged","all","excluded"] as const).map(id=><button key={id} className={button+(reviewFilter===id?" bg-indigo-50 text-indigo-700":"")} onClick={()=>{setReviewFilter(id);setPage(0)}}>{id==="flagged"?"Needs review":id==="all"?"All votes":"Excluded"}</button>)}
           <input aria-label="Search votes" value={query} onChange={e=>{setQuery(e.target.value);setPage(0)}} placeholder="Search ID or rating…" className="ml-auto rounded-lg border border-slate-200 px-3 py-2 text-sm dark:bg-slate-900"/>
         </div>
-        <div className="overflow-x-auto"><table className="w-full min-w-[780px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{["Vote","Participant","Caption","Rating","Response time","Reason","Manual exclusion"].map(h=><th className="px-3 py-3" key={h}>{h}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 dark:divide-slate-800">{visible.map(v=><tr key={v.id} className={effectiveExcluded.has(v.id)?"opacity-55":""}><td className="px-3 py-3">#{v.id}</td><td className="px-3 py-3 font-mono text-xs" title={v.user}>{v.user.slice(0,8)}…</td><td className="px-3 py-3 font-mono text-xs" title={v.caption}>{v.caption.slice(0,8)}…</td><td className="px-3 py-3">{v.value}</td><td className="px-3 py-3">{v.timeMs===null?"N/A":(v.timeMs/1000).toFixed(2)+" s"}</td><td className="px-3 py-3 text-amber-700">{v.reasons.join(", ")||"None"}</td><td className="px-3 py-3"><input aria-label={`Exclude vote ${v.id}`} type="checkbox" checked={manual.has(v.id)} onChange={()=>setExcluded(old=>old.includes(v.id)?old.filter(x=>x!==v.id):[...old,v.id])}/></td></tr>)}</tbody></table></div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[960px] text-left text-sm">
+            <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{["Vote","Participant","Caption","Rating","Response time","Flag evidence","Preview status","Manual exclusion"].map(h=><th scope="col" className="px-3 py-3" key={h}>{h}</th>)}</tr></thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {visible.map(v => {
+                const exclusions = effectiveExcluded.get(v.id);
+                return <tr key={v.id}>
+                  <td className="px-3 py-3">#{v.id}</td>
+                  <td className="px-3 py-3 font-mono text-xs" title={v.user}>{v.user.length>8?v.user.slice(0,8)+"…":v.user}</td>
+                  <td className="px-3 py-3 font-mono text-xs" title={v.caption}>{v.caption.length>8?v.caption.slice(0,8)+"…":v.caption}</td>
+                  <td className="px-3 py-3">{v.value}</td>
+                  <td className="px-3 py-3">{v.timeMs===null?"N/A":(v.timeMs/1000).toFixed(3)+" s"}</td>
+                  <td className="px-3 py-3 text-amber-700 dark:text-amber-300">{v.reasons.length?v.reasons.map(reason=><div key={reason}>{reason}</div>):"No rule triggered"}</td>
+                  <td className="px-3 py-3">
+                    <span className="font-semibold">{exclusions?"Excluded":"Included"}</span>
+                    {exclusions?.map(reason=><div key={reason} className="text-slate-500 dark:text-slate-400">{reason}</div>)}
+                  </td>
+                  <td className="px-3 py-3"><input aria-label={`Exclude vote ${v.id}`} type="checkbox" checked={manual.has(v.id)} onChange={()=>setSettings(old=>({...old,excludedVotes:old.excludedVotes.includes(v.id)?old.excludedVotes.filter(id=>id!==v.id):[...old.excludedVotes,v.id]}))}/></td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+          {!visible.length && <p className="p-6 text-center text-sm text-slate-500">No votes match this view.</p>}
+        </div>
         <div className="flex items-center justify-between p-4 text-sm"><span>{filtered.length} matching votes</span><div className="flex items-center gap-3"><button className={button} disabled={current===0} onClick={()=>setPage(p=>p-1)}>Previous</button><span>{current+1} / {pageCount}</span><button className={button} disabled={current+1>=pageCount} onClick={()=>setPage(p=>p+1)}>Next</button></div></div>
       </section>}
 
-      {tab==="overview" && <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{([["Total votes",votes.length],["Flagged votes",flagged.length],["Flagged participants",flaggedParticipants.length],["Excluded votes",effectiveExcluded.size],["Included votes",included.length]] as const).map(([label,n])=><div key={label} className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-3xl font-semibold">{n}</p></div>)}<div className="col-span-full rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"><h2 className="font-semibold">Detection settings</h2><label className="mt-3 block text-sm">High-frequency threshold: {burst} votes in 60 seconds<input className="mt-2 block w-full accent-indigo-600" type="range" min="3" max="20" step="1" value={burst} onChange={e=>setBurst(Number(e.target.value))}/></label></div></section>}
-      <p className="pb-5 text-xs text-slate-500">All filtering, including participant exclusions, is a temporary analysis preview. Original votes remain unchanged. Flagged patterns require researcher review. {studyId===1?"All records shown here are synthetic test data.":""}</p>
+      {tab==="overview" && <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{([["Total votes",votes.length],["Flagged votes",flagged.length],["Flagged participants",flaggedParticipants.length],["Excluded votes",effectiveExcluded.size],["Included votes",included.length]] as const).map(([label,n])=><div key={label} className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-3xl font-semibold">{n}</p></div>)}<div className="col-span-full rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"><h2 className="font-semibold">Detection settings</h2><label className="mt-3 block text-sm">High-frequency threshold: {burst} votes in 60 seconds<input className="mt-2 block w-full accent-indigo-600" type="range" min="3" max="20" step="1" value={burst} onChange={e=>setSettings(old=>({...old,burst:Number(e.target.value)}))}/></label></div></section>}
+      <p className="pb-5 text-xs text-slate-500">All filtering, including participant exclusions, is a temporary analysis preview. Original votes remain unchanged. Flagged patterns require researcher review.</p>
     </div>
   </main>;
 }
