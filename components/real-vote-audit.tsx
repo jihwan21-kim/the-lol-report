@@ -1,12 +1,14 @@
 "use client";
 
+import { fasterThan, retainedAtThreshold } from "@/utils/vote-threshold";
 import { useMemo, useState } from "react";
 
 export type AuditVote = { id:number; user:string; caption:string; value:string; timeMs:number|null; at:string };
 type Vote = AuditVote & { reasons:string[] };
 type ParticipantRisk = { user:string; total:number; fast:number; fastShare:number; maxBurst:number; dominantShare:number; reasons:string[] };
 const isPositive = (v:AuditVote) => ["funny","very funny","up","vote up","1"].includes(v.value.toLowerCase());
-const voteDirection = (v:AuditVote) => isPositive(v) ? "Vote Up" : "Vote Down";
+const ratings = ["Vote Up", "Vote Down"] as const;
+const thresholdChoices = Array.from({ length: 51 }, (_, step) => step / 10);
 const percent = (n:number,d:number) => d ? (n/d*100).toFixed(1)+"%" : "N/A";
 const csvCell = (v:string|number|null) => '"' + String(v ?? "").replace(/"/g,'""') + '"';
 const button = "rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800";
@@ -27,6 +29,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
   const [tab,setTab] = useState<"charts"|"participants"|"review"|"overview">("charts");
   const [chartPage,setChartPage] = useState(0);
   const [seconds,setSeconds] = useState(1);
+  const [comparisonSeconds, setComparisonSeconds] = useState([0.5, 2]);
   const [burst,setBurst] = useState(8);
   const [removeBurst,setRemoveBurst] = useState(false);
   const [excluded,setExcluded] = useState<number[]>([]);
@@ -48,7 +51,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
       const t=Date.parse(v.at);
       const frequency=Number.isFinite(t) ? (byUser.get(v.user)??[]).filter(x=>Math.abs(x-t)<=30000).length : 0;
       const reasons=[
-        ...(v.timeMs!==null && v.timeMs>=0 && v.timeMs<seconds*1000 ? ["Fast response"]:[]),
+        ...(fasterThan(v, seconds) ? ["Fast response"]:[]),
         ...(frequency>=burst ? ["High frequency"]:[])
       ];
       return {...v,reasons};
@@ -67,7 +70,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     }
     return Array.from(groups,([user,rows])=>{
       const total=rows.length;
-      const fast=rows.filter(v=>v.timeMs!==null && v.timeMs>=0 && v.timeMs<seconds*1000).length;
+      const fast=rows.filter(v=>fasterThan(v, seconds)).length;
       const fastShare=total ? fast/total : 0;
       const positive=rows.filter(isPositive).length;
       const dominantShare=total ? Math.max(positive,total-positive)/total : 0;
@@ -86,19 +89,36 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     }).sort((a,b)=>b.reasons.length-a.reasons.length||b.total-a.total||a.user.localeCompare(b.user));
   },[analyzed,seconds,burst]);
   const flaggedParticipants=participants.filter(p=>p.reasons.length>0);
-  const effectiveExcluded=useMemo(()=>new Set([...excluded,...analyzed.filter(v=>
-    (v.timeMs!==null && v.timeMs>=0 && v.timeMs<seconds*1000) ||
-    (removeBurst && v.reasons.includes("High frequency"))
-  ).map(v=>v.id),...analyzed.filter(v=>excludedUsers.includes(v.user)).map(v=>v.id)]),[excluded,analyzed,seconds,removeBurst,excludedUsers]);
-  const included=analyzed.filter(v=>!effectiveExcluded.has(v.id));
+  const fixedExclusions = useMemo(() => {
+    const ids = new Set(excluded);
+    const users = new Set(excludedUsers);
+    for (const vote of analyzed) {
+      if (users.has(vote.user) || (removeBurst && vote.reasons.includes("High frequency"))) {
+        ids.add(vote.id);
+      }
+    }
+    return ids;
+  }, [excluded, excludedUsers, analyzed, removeBurst]);
+  const included = useMemo(() => retainedAtThreshold(analyzed, fixedExclusions, seconds),
+    [analyzed, fixedExclusions, seconds]);
+  const effectiveExcluded = useMemo(() => {
+    const ids = new Set(analyzed.map(v => v.id));
+    for (const vote of included) ids.delete(vote.id);
+    return ids;
+  }, [analyzed, included]);
+  const alternatives = useMemo(() => comparisonSeconds.map(threshold => {
+    const kept = retainedAtThreshold(analyzed, fixedExclusions, threshold);
+    return { kept: kept.length, funny: percent(kept.filter(isPositive).length, kept.length) };
+  }), [comparisonSeconds, analyzed, fixedExclusions]);
   const stats=useMemo(()=>{
     const groups=new Map<string,Vote[]>();
     for(const v of analyzed) groups.set(v.caption,[...(groups.get(v.caption)??[]),v]);
     const base=Array.from(groups,([id,rows],index)=>{
       const kept=rows.filter(v=>!effectiveExcluded.has(v.id));
       const before=100*rows.filter(isPositive).length/rows.length;
-      const after=kept.length ? 100*kept.filter(isPositive).length/kept.length : null;
-      return {id,label:"Humor "+(index+1),total:rows.length,kept:kept.length,flagged:rows.filter(v=>v.reasons.length).length,before,after,delta:after===null?null:after-before};
+      const positive = kept.filter(isPositive).length;
+      const after=kept.length ? 100*positive/kept.length : null;
+      return {id,label:"Humor "+(index+1),total:rows.length,positive,kept:kept.length,flagged:rows.filter(v=>v.reasons.length).length,before,after,delta:after===null?null:after-before};
     });
     // Ranks use descending positive-vote percentage and a stable ID tie-break.
     // A humor with no retained votes has no filtered rank.
@@ -134,8 +154,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
       return comparison || Number(a.label.slice(6))-Number(b.label.slice(6));
     });
   },[stats,comparisonSort]);
-  const ratings = ["Vote Up","Vote Down"];
-  const bubbleCounts = useMemo(()=>stats.map(s=>ratings.map(rating=>included.filter(v=>v.caption===s.id && voteDirection(v)===rating).length)),[stats,included]);
+  const bubbleCounts = stats.map(s => [s.positive, s.kept - s.positive]);
   const maxBubble = Math.max(1,...bubbleCounts.flat());
   const chartPageSize=20;
   const chartPageCount=Math.max(1,Math.ceil(stats.length/chartPageSize));
@@ -145,6 +164,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
   const shownBubbleCounts=shownStats.map((_,i)=>bubbleCounts[chartStart+i]??[0,0]);
   const overallBefore=percent(analyzed.filter(isPositive).length,analyzed.length);
   const overallAfter=percent(included.filter(isPositive).length,included.length);
+  const scenarios = [{ kept: included.length, funny: overallAfter }, ...alternatives];
   const exportCsv=()=>{
     const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants"];
     const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length].map(csvCell).join(","));
@@ -180,10 +200,45 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Exclude votes faster than</h2><p className="text-sm text-slate-500">Move the slider. Preview changes instantly; participant exclusions can be controlled in Review participants.</p></div><strong className="rounded-xl bg-indigo-50 px-4 py-2 text-2xl tabular-nums text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">{seconds.toFixed(1)} s</strong></div>
           <input aria-label="Minimum response time in seconds" type="range" min="0" max="5" step="0.1" value={seconds} onChange={e=>setSeconds(Number(e.target.value))} className="mt-5 w-full cursor-pointer accent-indigo-600"/>
-          <div className="mt-1 flex justify-between text-xs text-slate-500"><span>0 s (keep all)</span><span>2.5 s</span><span>5 s</span></div>
+          <div className="mt-1 flex justify-between text-xs text-slate-500"><span>0 s (no time filter)</span><span>2.5 s</span><span>5 s</span></div>
           <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={removeBurst} onChange={e=>setRemoveBurst(e.target.checked)} className="h-4 w-4 accent-indigo-600"/>Also exclude high-frequency votes (≥ {burst} votes / 60 s)</label>
           <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {([["Total votes",votes.length],["Flagged participants",flaggedParticipants.length],["Excluded participants",excludedUsers.length],["Excluded votes",effectiveExcluded.size],["Original funny rate",overallBefore],["Filtered funny rate",overallAfter]] as const).map(([label,value])=><div key={label} className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-2xl font-semibold tabular-nums">{value}</p></div>)}
+          </div>
+          <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-700">
+            <h3 className="font-semibold">Compare response-time thresholds</h3>
+            <p className="mt-1 text-sm text-slate-500">Compare the active slider with two other cutoffs. All three use the same participant, individual vote, and high-frequency exclusions.</p>
+            <div className="mt-3 overflow-x-auto">
+              <table aria-label="Response-time threshold comparison" className="w-full min-w-[480px] text-left text-sm tabular-nums">
+                <thead className="bg-slate-50 dark:bg-slate-800">
+                  <tr>
+                    <th scope="col" className="p-3">Measure</th>
+                    <th scope="col" className="p-3 text-indigo-600 dark:text-indigo-300">Active · {seconds.toFixed(1)} s</th>
+                    {comparisonSeconds.map((value, index) => <th scope="col" key={index} className="p-3">
+                      <label className="flex flex-wrap items-center gap-2">Compare {index + 1}
+                        <select value={value} className="rounded border bg-white px-2 py-1 dark:bg-slate-900"
+                          onChange={event => {
+                            const next = Number(event.target.value);
+                            setComparisonSeconds(previous => previous.map((old, i) => i === index ? next : old));
+                          }}>
+                          {thresholdChoices.map(choice => <option key={choice} value={choice}>{choice.toFixed(1)} s</option>)}
+                        </select>
+                      </label>
+                    </th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {[
+                    { label: "Excluded votes", values: scenarios.map(s => votes.length - s.kept) },
+                    { label: "Remaining votes", values: scenarios.map(s => s.kept) },
+                    { label: "Filtered funny rate", values: scenarios.map(s => s.funny) },
+                  ].map(row => <tr key={row.label} className="border-b border-slate-100 dark:border-slate-800">
+                    <th scope="row" className="p-3 font-medium">{row.label}</th>
+                    {row.values.map((value, index) => <td key={index} className="p-3">{value.toLocaleString("en-US")}</td>)}
+                  </tr>)}
+                </tbody>
+              </table>
+            </div>
           </div>
         </section>
 
@@ -194,8 +249,8 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
           </div>
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-slate-300">
-              <span className="flex items-center gap-2"><span className="h-3 w-3 rounded-sm bg-blue-600"/>Vote Up</span>
-              <span className="flex items-center gap-2"><span className="h-3 w-3 rounded-sm bg-orange-500"/>Vote Down</span>
+              <span className="flex items-center gap-2"><span className="h-3 w-3 rounded-sm bg-blue-600"/>Vote Up · Funny or Very Funny</span>
+              <span className="flex items-center gap-2"><span className="h-3 w-3 rounded-sm bg-orange-500"/>Vote Down · All other ratings, including neutral responses</span>
               <span>Darker cells mean more votes; each cell shows its count.</span>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -236,14 +291,14 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
               <text x={width/2} y={height-7} textAnchor="middle" fontSize="13" fontWeight="600" fill="currentColor">Humor number</text>
             </svg>
           </div> : <p className="py-16 text-center text-sm text-slate-500">No vote ratings available.</p>}
-          <p className="mt-2 text-xs text-slate-500">Showing 20 humors per page so vote counts stay readable. Color intensity uses one shared scale across the full study. For Study 1, synthetic six-level ratings are grouped into Up (funny/very funny) and Down (all other ratings); original stored records are unchanged.</p>
+          <p className="mt-2 text-xs text-slate-500">Showing 20 humors per page so vote counts stay readable. Color intensity uses one shared scale across the full study.</p>
         </section>
 
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
           <div className="mb-4">
             <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">At a glance</p>
             <h2 className="mt-1 text-lg font-semibold">Biggest ranking changes after filtering</h2>
-            <p className="mt-1 text-sm text-slate-500">Compare each humor's original rank with its filtered rank. Up means it moved closer to #1; down means it moved lower.</p>
+            <p className="mt-1 text-sm text-slate-500">Compare the original and filtered ranks for each humor. Up means it moved closer to #1; down means it moved lower.</p>
           </div>
           <div className="grid gap-4 md:grid-cols-2">
             {[
@@ -264,7 +319,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
                       <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" role="img" aria-label={`${s.label} changed ${Math.abs(shift)} ranking places`}>
                         <div className={`h-full rounded-full ${group.color}`} style={{width:`${Math.max(8,Math.round(Math.abs(shift)/maxShift*100))}%`}}/>
                       </div>
-                      <p className={`mt-1 text-xs font-medium ${group.tone}`}>{shift>0?`↑ Improved ${shift} places`:`↓ Fell ${Math.abs(shift)} places`}</p>
+                      <p className={`mt-1 text-xs font-medium ${group.tone}`}>{shift>0?`↑ Improved ${shift} places`:`↓ Fell ${Math.abs(shift)} places`} · {s.kept.toLocaleString("en-US")} {s.kept === 1 ? "vote" : "votes"} remaining</p>
                     </li>;
                   })}
                 </ol> : <p className="mt-3 rounded-md bg-slate-50 p-3 text-sm text-slate-500 dark:bg-slate-800/60">{group.empty}</p>}
@@ -275,7 +330,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
 
         <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
           <div className="flex flex-wrap items-center justify-between gap-3 p-5"><div><h2 className="text-lg font-semibold">Is each humor rated funny?</h2><p className="text-sm text-slate-500">Compare positive rates and rank movement. Click a column heading to sort; click again to reverse. “Insufficient” means no votes remain.</p></div><button className={button} onClick={exportCsv} disabled={!stats.length}>Export results</button></div>
-          <div className="overflow-x-auto"><table className="w-full min-w-[850px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{comparisonColumns.map(({key,label})=><th className="px-3 py-3" key={key} scope="col" aria-sort={comparisonSort.key===key?(comparisonSort.direction==="asc"?"ascending":"descending"):"none"}><button type="button" className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-sm text-left font-semibold hover:text-indigo-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 dark:hover:text-indigo-400" onClick={()=>setComparisonSort(old=>({key,direction:old.key===key?(old.direction==="asc"?"desc":"asc"):(key==="humor"?"asc":"desc")}))}>{label}<span aria-hidden="true" className={comparisonSort.key===key?"text-indigo-600 dark:text-indigo-400":"text-slate-400"}>{comparisonSort.key===key?(comparisonSort.direction==="asc"?"↑":"↓"):"↕"}</span></button></th>)}</tr></thead><tbody className="divide-y divide-slate-100 dark:divide-slate-800">{sortedStats.map(s=><tr key={s.id}><td className="px-4 py-3 font-medium" title={s.id}>{s.label}</td><td className="px-4 py-3">{s.before.toFixed(1)}%</td><td className="px-4 py-3 font-semibold">{s.after===null?"N/A":s.after.toFixed(1)+"%"}</td><td className="px-4 py-3">{s.delta===null?"—":(s.delta>0?"+":"")+s.delta.toFixed(1)+" pp"}</td><td className="px-4 py-3">#{s.beforeRank}</td><td className="px-4 py-3">{s.afterRank===null?"N/A":"#"+s.afterRank}</td><td className="px-4 py-3 font-semibold">{s.rankChange===null?"—":s.rankChange>0?"↑ "+s.rankChange:s.rankChange<0?"↓ "+Math.abs(s.rankChange):"No change"}</td><td className="px-4 py-3">{s.kept} / {s.total}</td><td className="px-4 py-3"><span className={`rounded-md px-2 py-1 text-xs font-semibold ${s.after===null?"bg-slate-100 text-slate-600":s.after>=50?"bg-emerald-50 text-emerald-700":"bg-rose-50 text-rose-700"}`}>{s.after===null?"Insufficient":s.after>=50?"Rated funny":"Rated not funny"}</span></td></tr>)}</tbody></table>{!stats.length&&<p className="p-8 text-center text-sm text-slate-500">No humor ratings available.</p>}</div>
+          <div className="overflow-x-auto"><table className="w-full min-w-[850px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{comparisonColumns.map(({key,label})=><th className="px-3 py-3" key={key} scope="col" aria-sort={comparisonSort.key===key?(comparisonSort.direction==="asc"?"ascending":"descending"):"none"}><button type="button" className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-sm text-left font-semibold hover:text-indigo-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 dark:hover:text-indigo-400" onClick={()=>setComparisonSort(old=>({key,direction:old.key===key?(old.direction==="asc"?"desc":"asc"):(key==="humor"?"asc":"desc")}))}>{label}<span aria-hidden="true" className={comparisonSort.key===key?"text-indigo-600 dark:text-indigo-400":"text-slate-400"}>{comparisonSort.key===key?(comparisonSort.direction==="asc"?"↑":"↓"):"↕"}</span></button></th>)}</tr></thead><tbody className="divide-y divide-slate-100 dark:divide-slate-800">{sortedStats.map(s=><tr key={s.id}><td className="px-4 py-3 font-medium" title={s.id}>{s.label}</td><td className="px-4 py-3">{s.before.toFixed(1)}%</td><td className="px-4 py-3 font-semibold">{s.after===null?"N/A":s.after.toFixed(1)+"%"}</td><td className="px-4 py-3">{s.delta===null?"—":(s.delta>0?"+":"")+s.delta.toFixed(1)+" pp"}</td><td className="px-4 py-3">#{s.beforeRank}</td><td className="px-4 py-3">{s.afterRank===null?"N/A":"#"+s.afterRank}</td><td className="px-4 py-3 font-semibold">{s.rankChange===null?"—":s.rankChange>0?"↑ "+s.rankChange:s.rankChange<0?"↓ "+Math.abs(s.rankChange):"No change"}</td><td className="px-4 py-3">{s.kept} / {s.total}</td><td className="px-4 py-3"><span className={`rounded-md px-2 py-1 text-xs font-semibold ${s.after===null?"bg-slate-100 text-slate-600":s.after>=50?"bg-emerald-50 text-emerald-700":"bg-rose-50 text-rose-700"}`}>{s.after===null?"Insufficient":s.after>=50?"Rated funny":"Below 50% funny"}</span></td></tr>)}</tbody></table>{!stats.length&&<p className="p-8 text-center text-sm text-slate-500">No humor ratings available.</p>}</div>
         </section>
       </>}
 
