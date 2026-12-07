@@ -35,6 +35,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
   const [excluded,setExcluded] = useState<number[]>([]);
   const [excludedUsers,setExcludedUsers] = useState<string[]>([]);
   const [participantFilter,setParticipantFilter] = useState<"flagged"|"all">("flagged");
+  const [reviewUser, setReviewUser] = useState<string | null>(null);
   const [query,setQuery] = useState("");
   const [page,setPage] = useState(0);
   const [reviewFilter,setReviewFilter] = useState<"flagged"|"all"|"excluded">("flagged");
@@ -89,18 +90,26 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     }).sort((a,b)=>b.reasons.length-a.reasons.length||b.total-a.total||a.user.localeCompare(b.user));
   },[analyzed,seconds,burst]);
   const flaggedParticipants=participants.filter(p=>p.reasons.length>0);
-  const fixedExclusions = useMemo(() => {
-    const ids = new Set(excluded);
-    const users = new Set(excludedUsers);
+  const excludedUserSet = useMemo(() => new Set(excludedUsers), [excludedUsers]);
+  const fixedReasons = useMemo(() => {
+    const byVote = new Map<number, string[]>();
     for (const vote of analyzed) {
-      if (users.has(vote.user) || (removeBurst && vote.reasons.includes("High frequency"))) {
-        ids.add(vote.id);
-      }
+      const reasons: string[] = [];
+      if (manual.has(vote.id)) reasons.push("Manually excluded");
+      if (excludedUserSet.has(vote.user)) reasons.push("Participant excluded");
+      if (removeBurst && vote.reasons.includes("High frequency")) reasons.push("High-frequency filter");
+      if (reasons.length) byVote.set(vote.id, reasons);
     }
-    return ids;
-  }, [excluded, excludedUsers, analyzed, removeBurst]);
+    return byVote;
+  }, [manual, excludedUserSet, analyzed, removeBurst]);
+  const fixedExclusions = useMemo(() => new Set(fixedReasons.keys()), [fixedReasons]);
   const included = useMemo(() => retainedAtThreshold(analyzed, fixedExclusions, seconds),
     [analyzed, fixedExclusions, seconds]);
+  const remainingByUser = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const vote of included) counts.set(vote.user, (counts.get(vote.user) ?? 0) + 1);
+    return counts;
+  }, [included]);
   const effectiveExcluded = useMemo(() => {
     const ids = new Set(analyzed.map(v => v.id));
     for (const vote of included) ids.delete(vote.id);
@@ -194,10 +203,19 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     const url=URL.createObjectURL(new Blob([[header.join(","),...lines].join("\r\n")],{type:"text/csv;charset=utf-8"}));
     const link=document.createElement("a");link.href=url;link.download=`study-${studyId}-humor-comparison.csv`;link.click();URL.revokeObjectURL(url);
   };
+  const humorLabels = useMemo(() => new Map(stats.map(row => [row.id, row.label])), [stats]);
+  function viewParticipantVotes(user: string) {
+    setReviewUser(user);
+    setReviewFilter("all");
+    setQuery("");
+    setPage(0);
+    setTab("review");
+  }
   const filtered=analyzed.filter(v=>{
+    if (reviewUser !== null && v.user !== reviewUser) return false;
     if(reviewFilter==="flagged" && !v.reasons.length) return false;
     if(reviewFilter==="excluded" && !effectiveExcluded.has(v.id)) return false;
-    return !query || [String(v.id),v.user,v.caption,v.value].some(s=>s.toLowerCase().includes(query.toLowerCase()));
+    return !query || [String(v.id),v.user,v.caption,humorLabels.get(v.caption) ?? "",v.value].some(s=>s.toLowerCase().includes(query.toLowerCase()));
   });
   const pageCount=Math.max(1,Math.ceil(filtered.length/20));
   const current=Math.min(page,pageCount-1);
@@ -387,22 +405,58 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
         </div>
         <div className="overflow-x-auto"><table className="w-full min-w-[920px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{["Participant","Votes","Fast votes","Max in 60 s","Same-direction votes","Detection reasons","Exclude participant"].map(h=><th key={h} className="px-3 py-3">{h}</th>)}</tr></thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{participants.filter(p=>participantFilter==="all"||p.reasons.length).map(p=><tr key={p.user} className={excludedUsers.includes(p.user)?"bg-amber-50/60 dark:bg-amber-900/10":""}>
-            <td className="px-3 py-3 font-mono text-xs" title={p.user}>{p.user.length>18?p.user.slice(0,14)+"…":p.user}</td>
+            <td className="sticky left-0 z-10 bg-white px-3 py-3 dark:bg-slate-900">
+              <span className="block max-w-32 truncate font-mono text-xs" title={p.user}>{p.user}</span>
+              <button className="py-1 text-xs font-medium text-indigo-700 underline dark:text-indigo-300" aria-label={`View votes for ${p.user}`} onClick={() => viewParticipantVotes(p.user)}>View votes</button>
+            </td>
             <td className="px-3 py-3">{p.total}</td><td className="px-3 py-3">{p.fast} ({(100*p.fastShare).toFixed(0)}%)</td>
             <td className="px-3 py-3">{p.maxBurst}</td><td className="px-3 py-3">{(100*p.dominantShare).toFixed(0)}%</td>
             <td className="px-3 py-3 text-amber-700 dark:text-amber-300">{p.reasons.join("; ")||"No rule triggered"}</td>
-            <td className="px-3 py-3"><label className="flex items-center gap-2"><input aria-label={"Exclude participant "+p.user} type="checkbox" checked={excludedUsers.includes(p.user)} onChange={e=>setExcludedUsers(old=>e.target.checked?[...old,p.user]:old.filter(id=>id!==p.user))}/>Exclude all votes</label></td>
+            <td className="px-3 py-3"><label className="flex items-center gap-2"><input aria-label={"Exclude participant "+p.user} type="checkbox" checked={excludedUsers.includes(p.user)} onChange={e=>setExcludedUsers(old=>e.target.checked?[...old,p.user]:old.filter(id=>id!==p.user))}/>Exclude all votes</label>
+              <span className="mt-1 block text-xs text-slate-500">{excludedUserSet.has(p.user) ? "Participant excluded" : `${remainingByUser.get(p.user) ?? 0} additional votes`}</span>
+            </td>
           </tr>)}</tbody></table></div>
         {participantFilter==="flagged"&&!flaggedParticipants.length&&<p className="p-8 text-center text-sm text-slate-500">No participants meet the current detection rules. Adjust the time or frequency thresholds in Charts or Overview.</p>}
       </section>}
 
       {tab==="review" && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3 p-5"><div><h2 className="text-lg font-semibold">Review individual votes</h2><p className="text-sm text-slate-500">Manually excluded votes also update the charts.</p></div><button className={button} onClick={()=>setExcluded([])}>Reset manual exclusions</button></div>
+        <div className="flex flex-wrap items-center justify-between gap-3 p-5"><div><h2 className="text-lg font-semibold">Review individual votes</h2><p className="text-sm text-slate-500">Status shows whether a vote counts in the charts. Manual exclusions apply alongside the current filters.</p></div><button className={button} onClick={()=>setExcluded([])}>Reset manual exclusions</button></div>
+        {reviewUser !== null && <div className="flex flex-wrap items-center gap-3 px-5 pb-3 text-sm">
+          <span className="rounded bg-indigo-50 px-2 py-1 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">Participant: {reviewUser}</span>
+          <button className={button} onClick={() => { setReviewUser(null); setPage(0); }}>Clear participant filter</button>
+        </div>}
         <div className="flex flex-wrap gap-3 border-y border-slate-100 p-4 dark:border-slate-800">
           {(["flagged","all","excluded"] as const).map(id=><button key={id} className={button+(reviewFilter===id?" bg-indigo-50 text-indigo-700":"")} onClick={()=>{setReviewFilter(id);setPage(0)}}>{id==="flagged"?"Needs review":id==="all"?"All votes":"Excluded"}</button>)}
           <input aria-label="Search votes" value={query} onChange={e=>{setQuery(e.target.value);setPage(0)}} placeholder="Search ID or rating…" className="ml-auto rounded-lg border border-slate-200 px-3 py-2 text-sm dark:bg-slate-900"/>
         </div>
-        <div className="overflow-x-auto"><table className="w-full min-w-[780px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{["Vote","Participant","Caption","Rating","Response time","Reason","Manual exclusion"].map(h=><th className="px-3 py-3" key={h}>{h}</th>)}</tr></thead><tbody className="divide-y divide-slate-100 dark:divide-slate-800">{visible.map(v=><tr key={v.id} className={effectiveExcluded.has(v.id)?"opacity-55":""}><td className="px-3 py-3">#{v.id}</td><td className="px-3 py-3 font-mono text-xs" title={v.user}>{v.user.slice(0,8)}…</td><td className="px-3 py-3 font-mono text-xs" title={v.caption}>{v.caption.slice(0,8)}…</td><td className="px-3 py-3">{v.value}</td><td className="px-3 py-3">{v.timeMs===null?"N/A":(v.timeMs/1000).toFixed(2)+" s"}</td><td className="px-3 py-3 text-amber-700">{v.reasons.join(", ")||"None"}</td><td className="px-3 py-3"><input aria-label={`Exclude vote ${v.id}`} type="checkbox" checked={manual.has(v.id)} onChange={()=>setExcluded(old=>old.includes(v.id)?old.filter(x=>x!==v.id):[...old,v.id])}/></td></tr>)}</tbody></table></div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[880px] text-left text-sm">
+            <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>
+              <th scope="col" className="sticky left-0 z-10 bg-slate-50 px-3 py-3 dark:bg-slate-800">Humor</th>
+              {["Vote", "Participant", "Rating", "Response time", "Review flags", "Status", "Manual exclusion"].map(h => <th key={h} scope="col" className="px-3 py-3">{h}</th>)}
+            </tr></thead>
+            <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+              {visible.map(v => {
+                const reasons = [...(fixedReasons.get(v.id) ?? [])];
+                if (fasterThan(v, seconds)) reasons.push(`Under ${seconds.toFixed(1)} s`);
+                return <tr key={v.id}>
+                  <th scope="row" className="sticky left-0 z-10 whitespace-nowrap bg-white px-3 py-3 font-medium dark:bg-slate-900" title={v.caption}>{humorLabels.get(v.caption)}</th>
+                  <td className="px-3 py-3">#{v.id}</td>
+                  <td className="px-3 py-3"><span className="block max-w-32 truncate font-mono text-xs" title={v.user}>{v.user}</span></td>
+                  <td className="px-3 py-3">{v.value}</td>
+                  <td className="px-3 py-3">{v.timeMs === null ? "N/A" : (v.timeMs / 1000).toFixed(2) + " s"}</td>
+                  <td className="px-3 py-3">{v.reasons.join(", ") || "None"}</td>
+                  <td className="px-3 py-3">
+                    <span className={reasons.length ? "font-semibold text-amber-800 dark:text-amber-300" : "font-medium text-emerald-700 dark:text-emerald-300"}>{reasons.length ? "Excluded" : "Included"}</span>
+                    {reasons.map(reason => <span key={reason} className="block text-xs text-slate-600 dark:text-slate-300">{reason}</span>)}
+                  </td>
+                  <td className="px-3 py-3"><input aria-label={`Exclude vote ${v.id}`} type="checkbox" checked={manual.has(v.id)} onChange={() => setExcluded(old => old.includes(v.id) ? old.filter(id => id !== v.id) : [...old, v.id])}/></td>
+                </tr>;
+              })}
+            </tbody>
+          </table>
+          {!visible.length && <p className="p-5 text-sm text-slate-500">No votes match the current filters.</p>}
+        </div>
         <div className="flex items-center justify-between p-4 text-sm"><span>{filtered.length} matching votes</span><div className="flex items-center gap-3"><button className={button} disabled={current===0} onClick={()=>setPage(p=>p-1)}>Previous</button><span>{current+1} / {pageCount}</span><button className={button} disabled={current+1>=pageCount} onClick={()=>setPage(p=>p+1)}>Next</button></div></div>
       </section>}
 
