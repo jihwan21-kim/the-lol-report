@@ -106,10 +106,35 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     for (const vote of included) ids.delete(vote.id);
     return ids;
   }, [analyzed, included]);
-  const alternatives = useMemo(() => comparisonSeconds.map(threshold => {
-    const kept = retainedAtThreshold(analyzed, fixedExclusions, threshold);
-    return { kept: kept.length, funny: percent(kept.filter(isPositive).length, kept.length) };
-  }), [comparisonSeconds, analyzed, fixedExclusions]);
+  const scenarios = useMemo(() => {
+    const retained = [included, ...comparisonSeconds.map(value =>
+      retainedAtThreshold(analyzed, fixedExclusions, value)
+    )];
+    return retained.map(rows => {
+      const counts = new Map<string, [number, number]>();
+      let positive = 0;
+      let peak = 0;
+      for (const vote of rows) {
+        const pair = counts.get(vote.caption) ?? [0, 0];
+        const direction = isPositive(vote) ? 0 : 1;
+        pair[direction]++;
+        counts.set(vote.caption, pair);
+        if (direction === 0) positive++;
+        peak = Math.max(peak, pair[direction]);
+      }
+      return { counts, peak, kept: rows.length, funny: percent(positive, rows.length) };
+    });
+  }, [included, comparisonSeconds, analyzed, fixedExclusions]);
+  function comparisonSelector(index: number, location: string) {
+    return <select aria-label={`${location} Compare ${index + 1}`} value={comparisonSeconds[index]}
+      className="rounded border bg-white px-1 py-1 tabular-nums dark:bg-slate-900"
+      onChange={event => {
+        const next = Number(event.target.value);
+        setComparisonSeconds(previous => previous.map((old, i) => i === index ? next : old));
+      }}>
+      {thresholdChoices.map(choice => <option key={choice} value={choice}>{choice.toFixed(1)} s</option>)}
+    </select>;
+  }
   const stats=useMemo(()=>{
     const groups=new Map<string,Vote[]>();
     for(const v of analyzed) groups.set(v.caption,[...(groups.get(v.caption)??[]),v]);
@@ -155,17 +180,14 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
       return comparison || Number(a.label.slice(6))-Number(b.label.slice(6));
     });
   },[stats,comparisonSort]);
-  const bubbleCounts = stats.map(s => [s.positive, s.kept - s.positive]);
-  const maxBubble = Math.max(1,...bubbleCounts.flat());
+  const heatmapPeak = Math.max(1, ...scenarios.map(scenario => scenario.peak));
   const chartPageSize=20;
   const chartPageCount=Math.max(1,Math.ceil(stats.length/chartPageSize));
   const currentChartPage=Math.min(chartPage,chartPageCount-1);
   const chartStart=currentChartPage*chartPageSize;
   const shownStats=stats.slice(chartStart,chartStart+chartPageSize);
-  const shownBubbleCounts=shownStats.map((_,i)=>bubbleCounts[chartStart+i]??[0,0]);
   const overallBefore=percent(analyzed.filter(isPositive).length,analyzed.length);
-  const overallAfter=percent(included.filter(isPositive).length,included.length);
-  const scenarios = [{ kept: included.length, funny: overallAfter }, ...alternatives];
+  const overallAfter = scenarios[0].funny;
   const exportCsv=()=>{
     const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants"];
     const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length].map(csvCell).join(","));
@@ -180,11 +202,6 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
   const pageCount=Math.max(1,Math.ceil(filtered.length/20));
   const current=Math.min(page,pageCount-1);
   const visible=filtered.slice(current*20,current*20+20);
-  const width=1100,left=120,right=20,top=28,bottom=38;
-  const rowH=70;
-  const height=top+bottom+Math.max(1,ratings.length)*rowH;
-  const plotW=width-left-right;
-  const colW=plotW/Math.max(1,shownStats.length);
   const rankImprovements=stats.filter(s=>s.rankChange!==null && s.rankChange>0).sort((a,b)=>(b.rankChange??0)-(a.rankChange??0)).slice(0,5);
   const rankDeclines=stats.filter(s=>s.rankChange!==null && s.rankChange<0).sort((a,b)=>(a.rankChange??0)-(b.rankChange??0)).slice(0,5);
   return <main className="min-h-screen bg-slate-50 px-4 py-6 text-slate-900 dark:bg-slate-950 dark:text-slate-100 sm:px-8">
@@ -215,15 +232,9 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
                   <tr>
                     <th scope="col" className="p-3">Measure</th>
                     <th scope="col" className="p-3 text-indigo-600 dark:text-indigo-300">Active · {seconds.toFixed(1)} s</th>
-                    {comparisonSeconds.map((value, index) => <th scope="col" key={index} className="p-3">
+                    {comparisonSeconds.map((_, index) => <th scope="col" key={index} className="p-3">
                       <label className="flex flex-wrap items-center gap-2">Compare {index + 1}
-                        <select value={value} className="rounded border bg-white px-2 py-1 dark:bg-slate-900"
-                          onChange={event => {
-                            const next = Number(event.target.value);
-                            setComparisonSeconds(previous => previous.map((old, i) => i === index ? next : old));
-                          }}>
-                          {thresholdChoices.map(choice => <option key={choice} value={choice}>{choice.toFixed(1)} s</option>)}
-                        </select>
+                        {comparisonSelector(index, "Summary")}
                       </label>
                     </th>)}
                   </tr>
@@ -243,10 +254,10 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
           </div>
         </section>
 
-        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
+        <section id="vote-distribution" className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
-            <div><h2 className="text-lg font-semibold">Humor × vote: Up / Down distribution</h2><p className="mt-1 text-sm text-slate-500">A paged heatmap shows the included vote count for each humor and direction. Use the controls to view 20 humors at a time.</p></div>
-            <button className={button} onClick={exportCsv} disabled={!stats.length}>Download CSV ↓</button>
+            <div><h2 className="text-lg font-semibold">Humor × vote: Up / Down distribution</h2><p className="mt-1 text-sm text-slate-500">Read across each humor to compare its remaining Vote Up and Vote Down counts at all three cutoffs.</p></div>
+            <button className={button} onClick={exportCsv} disabled={!stats.length}>Download active results ↓</button>
           </div>
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-4 text-xs text-slate-600 dark:text-slate-300">
@@ -260,39 +271,37 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
               <button className={button} onClick={()=>setChartPage(p=>Math.min(chartPageCount-1,p+1))} disabled={currentChartPage>=chartPageCount-1} aria-label="Show next 20 humors">Next</button>
             </div>
           </div>
-          {stats.length && ratings.length ? <div className="mt-3 overflow-x-auto rounded-lg bg-slate-50 p-2 dark:bg-slate-950/40">
-            <svg viewBox={`0 0 ${width} ${height}`} className="block h-auto w-full min-w-[920px]" role="img" aria-label={`Heatmap showing included Vote Up and Vote Down counts for humors ${chartStart+1} through ${Math.min(chartStart+chartPageSize,stats.length)}`}>
-              {ratings.map((rating,j)=>{
-                const y=top+j*rowH;
-                return <g key={rating}>
-                  <rect x={left} y={y+3} width={plotW} height={rowH-6} rx="8" fill={j===0?"#eff6ff":"#fff7ed"} opacity=".8"/>
-                  <text x={left-14} y={y+rowH/2+5} textAnchor="end" fontSize="14" fontWeight="600" fill="currentColor">{rating}</text>
-                </g>;
-              })}
-              {shownStats.map((s,i)=>{
-                const cx=left+(i+.5)*colW;
-                return <g key={s.id}>
-                  <text x={cx} y={height-bottom+22} textAnchor="middle" fontSize="12" fontWeight="600" fill="currentColor">{s.label.replace("Humor ","")}</text>
-                </g>;
-              })}
-              {shownStats.map((s,i)=>ratings.map((rating,j)=>{
-                const count=shownBubbleCounts[i]?.[j]??0;
-                const x=left+(i+.5)*colW-colW*.43;
-                const y=top+j*rowH+8;
-                const cellWidth=colW*.86;
-                const color=j===0?"#2563eb":"#f97316";
-                const opacity=count===0 ? 0.12 : 0.2+0.8*(count/maxBubble);
-                return <g key={s.id+rating}>
-                  <rect x={x} y={y} width={cellWidth} height={rowH-24} rx="6" fill={color} fillOpacity={opacity} stroke={color} strokeOpacity=".5">
-                    <title>{s.label} · {rating}: {count} included votes</title>
-                  </rect>
-                  <text x={x+cellWidth/2} y={y+(rowH-24)/2+5} textAnchor="middle" fontSize="13" fontWeight="700" fill={count===0?"#475569":"white"}>{count}</text>
-                </g>;
-              }))}
-              <text x={width/2} y={height-7} textAnchor="middle" fontSize="13" fontWeight="600" fill="currentColor">Humor number</text>
-            </svg>
+          {shownStats.length > 0 ? <div className="mt-3 overflow-x-auto">
+            <table aria-label="Vote counts by humor and response-time threshold" className="w-full min-w-[440px] border-separate border-spacing-1 text-center text-sm tabular-nums">
+              <thead>
+                <tr>
+                  <th rowSpan={2} scope="col" className="sticky left-0 z-10 bg-white px-1 text-left dark:bg-slate-900">Humor</th>
+                  <th colSpan={2} scope="colgroup" className="rounded bg-indigo-50 py-2 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">
+                    Active <span className="block">{seconds.toFixed(1)} s</span>
+                  </th>
+                  {comparisonSeconds.map((_, i) => <th key={i} colSpan={2} scope="colgroup" className="rounded bg-slate-50 py-2 dark:bg-slate-800">
+                    <span className="mb-1 block">Compare {i + 1}</span>{comparisonSelector(i, "Heatmap")}
+                  </th>)}
+                </tr>
+                <tr>{scenarios.map((_, i) => ratings.map((rating, direction) =>
+                  <th key={i + rating} scope="col" className={direction === 0 ? "text-blue-700 dark:text-blue-300" : "text-orange-800 dark:text-orange-300"}>{rating}</th>
+                ))}</tr>
+              </thead>
+              <tbody>{shownStats.map(humor => <tr key={humor.id}>
+                <th scope="row" className="sticky left-0 z-10 whitespace-nowrap bg-white px-1 text-left font-medium dark:bg-slate-900">{humor.label}</th>
+                {scenarios.map((scenario, i) => ratings.map((rating, direction) => {
+                  const count = scenario.counts.get(humor.id)?.[direction] ?? 0;
+                  const intensity = count / heatmapPeak;
+                  const lightness = 97 - intensity * 68;
+                  return <td key={i + rating} className="rounded py-1 font-semibold"
+                    style={{ backgroundColor: `hsl(${direction === 0 ? 216 : 26} 80% ${lightness}%)`, color: lightness < (direction === 0 ? 58 : 42) ? "#fff" : "#101827" }}>
+                    {count.toLocaleString("en-US")}
+                  </td>;
+                }))}
+              </tr>)}</tbody>
+            </table>
           </div> : <p className="py-16 text-center text-sm text-slate-500">No vote ratings available.</p>}
-          <p className="mt-2 text-xs text-slate-500">Showing 20 humors per page so vote counts stay readable. Color intensity uses one shared scale across the full study.</p>
+          <p className="mt-2 text-xs text-slate-500">Color intensity uses one scale across all three cutoffs and all pages.</p>
         </section>
 
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
