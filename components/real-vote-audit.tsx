@@ -115,10 +115,11 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     for(const v of analyzed) groups.set(v.caption,[...(groups.get(v.caption)??[]),v]);
     const base=Array.from(groups,([id,rows],index)=>{
       const kept=rows.filter(v=>!effectiveExcluded.has(v.id));
-      const before=100*rows.filter(isPositive).length/rows.length;
+      const originalPositive = rows.filter(isPositive).length;
+      const before = 100 * originalPositive / rows.length;
       const positive = kept.filter(isPositive).length;
       const after=kept.length ? 100*positive/kept.length : null;
-      return {id,label:"Humor "+(index+1),total:rows.length,positive,kept:kept.length,flagged:rows.filter(v=>v.reasons.length).length,before,after,delta:after===null?null:after-before};
+      return {id,label:"Humor "+(index+1),total:rows.length,originalPositive,positive,kept:kept.length,flagged:rows.filter(v=>v.reasons.length).length,before,after,delta:after===null?null:after-before};
     });
     // Ranks use descending positive-vote percentage and a stable ID tie-break.
     // A humor with no retained votes has no filtered rank.
@@ -298,7 +299,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
           <div className="mb-4">
             <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">At a glance</p>
             <h2 className="mt-1 text-lg font-semibold">Biggest ranking changes after filtering</h2>
-            <p className="mt-1 text-sm text-slate-500">Compare the original and filtered ranks for each humor. Up means it moved closer to #1; down means it moved lower.</p>
+            <p className="mt-1 text-sm text-slate-500">Select a humor to see which ratings were excluded and how its funny rate changed.</p>
           </div>
           <div className="grid gap-4 md:grid-cols-2">
             {[
@@ -312,14 +313,43 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
                   {group.items.map(s=>{
                     const shift=s.rankChange??0;
                     return <li key={s.id}>
-                      <div className="flex items-center justify-between gap-3 text-sm">
-                        <span className="font-medium">{s.label}</span>
-                        <span className="shrink-0 tabular-nums text-slate-500">#{s.beforeRank} → #{s.afterRank}</span>
-                      </div>
-                      <div className="mt-1.5 h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800" role="img" aria-label={`${s.label} changed ${Math.abs(shift)} ranking places`}>
-                        <div className={`h-full rounded-full ${group.color}`} style={{width:`${Math.max(8,Math.round(Math.abs(shift)/maxShift*100))}%`}}/>
-                      </div>
-                      <p className={`mt-1 text-xs font-medium ${group.tone}`}>{shift>0?`↑ Improved ${shift} places`:`↓ Fell ${Math.abs(shift)} places`} · {s.kept.toLocaleString("en-US")} {s.kept === 1 ? "vote" : "votes"} remaining</p>
+                      <details name="rank-breakdown" className="group rounded-lg border border-slate-200 dark:border-slate-700">
+                        <summary className="cursor-pointer list-none rounded-lg p-3 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-indigo-500 dark:hover:bg-slate-800 [&::-webkit-details-marker]:hidden">
+                          <span className="flex items-center justify-between gap-2 text-sm">
+                            <span className="font-semibold">{s.label}</span>
+                            <span className="ml-auto tabular-nums">#{s.beforeRank} → #{s.afterRank}</span>
+                            <span aria-hidden="true" className="text-indigo-600 group-open:rotate-180">▾</span>
+                          </span>
+                          <span aria-hidden="true" className="mt-1.5 block h-2 overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
+                            <span className={`block h-full rounded-full ${group.color}`} style={{width:`${Math.max(8,Math.round(Math.abs(shift)/maxShift*100))}%`}}/>
+                          </span>
+                          <span className={`mt-1 block text-xs font-medium ${group.tone}`}>{shift>0?`↑ Improved ${shift} places`:`↓ Fell ${Math.abs(shift)} places`} · {s.kept.toLocaleString("en-US")} {s.kept === 1 ? "vote" : "votes"} remaining</span>
+                        </summary>
+                        <div className="border-t border-slate-200 px-3 py-3 dark:border-slate-700">
+                          <table aria-label={`${s.label} vote breakdown`} className="w-full text-right text-xs tabular-nums">
+                            <thead className="text-slate-600 dark:text-slate-300">
+                              <tr>{["Votes", "Funny", "Other", "Total"].map((label, index) =>
+                                <th key={label} scope="col" className={index === 0 ? "pb-2 text-left" : "pb-2"}>{label}</th>
+                              )}</tr>
+                            </thead>
+                            <tbody>
+                              {[
+                                { label: "Before", total: s.total, funny: s.originalPositive },
+                                { label: "After", total: s.kept, funny: s.positive },
+                                { label: "Excluded", total: s.total - s.kept, funny: s.originalPositive - s.positive },
+                              ].map(({ label, total, funny }) => <tr key={label} className="border-t border-slate-100 dark:border-slate-800">
+                                <th scope="row" className="py-2 text-left font-medium">{label}</th>
+                                {[funny, total - funny].map((count, index) => <td key={index} className="py-2">
+                                  <span className="block font-semibold">{count.toLocaleString("en-US")}</span>
+                                  <span className="text-slate-500">{percent(count, total)}</span>
+                                </td>)}
+                                <td className="font-semibold">{total.toLocaleString("en-US")}</td>
+                              </tr>)}
+                            </tbody>
+                          </table>
+                          <p className="mt-2 text-xs text-slate-500">Funny includes Funny and Very Funny. Other includes all remaining ratings, including neutral. Percentages are shares of each row.</p>
+                        </div>
+                      </details>
                     </li>;
                   })}
                 </ol> : <p className="mt-3 rounded-md bg-slate-50 p-3 text-sm text-slate-500 dark:bg-slate-800/60">{group.empty}</p>}
