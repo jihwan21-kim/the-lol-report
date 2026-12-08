@@ -13,13 +13,20 @@ const settingsSchema = z.strictObject({
   seconds: z.number().min(0).max(5).multipleOf(0.1),
   burst: z.number().int().min(3).max(20),
   removeBurst: z.boolean(),
+  dateFrom: z.iso.date().optional(),
+  dateThrough: z.iso.date().optional(),
   activeIndex: z.number().int().min(0).max(2).optional(),
   comparisonSeconds: z.array(z.number().min(0).max(5).multipleOf(0.1)).length(2).optional(),
   excludedVotes: z.array(z.number().int()),
   excludedUsers: z.array(z.string()),
-});
+}).refine(s => !s.dateFrom || !s.dateThrough || s.dateFrom <= s.dateThrough);
 
 export type AuditSettings = z.infer<typeof settingsSchema>;
+
+export function voteDay(at: string) {
+  const ms = Date.parse(at);
+  return Number.isFinite(ms) ? new Date(ms).toISOString().slice(0, 10) : "";
+}
 
 export type TimedVote = AuditVote & { nearbyVotes: number };
 
@@ -91,7 +98,13 @@ export async function restoreAuditSnapshot(contents: string, source: AuditSource
   if (snapshot.studyId !== source.studyId || snapshot.isDemo !== source.isDemo) {
     throw new Error("These settings belong to a different study.");
   }
-  if (snapshot.voteFingerprint !== await fingerprintVotes(votes)) {
+  const currentFingerprint = await fingerprintVotes(votes);
+  // The date-distributed demo retains every ID, rating, response time and within-session interval.
+  // Accept only this exact fixture migration for previously saved demo previews.
+  const migratedDemo = source.isDemo && source.studyId === 1
+    && snapshot.voteFingerprint === "fe33d775d5c4d6a8de81613c39cb8f81c9fe842b7d9201f3fd46431c4d1eab86"
+    && currentFingerprint === "0533c0d522a622a0bb71edabe926c7e6b9579c074675594e2627d96b607524b7";
+  if (!migratedDemo && snapshot.voteFingerprint !== currentFingerprint) {
     throw new Error("The votes in this study have changed since these settings were saved.");
   }
 

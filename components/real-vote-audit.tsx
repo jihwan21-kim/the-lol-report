@@ -1,8 +1,9 @@
 "use client";
 
+import { AuditDateFilter, AuditDetectionSettings, filterInput } from "@/components/audit-filter-controls";
 import { fasterThan, retainedAtThreshold } from "@/utils/vote-threshold";
 import { type ChangeEvent, useMemo, useRef, useState } from "react";
-import { countNearbyVotes, createAuditSnapshot, isPositive, restoreAuditSnapshot, type AuditVote, type TimedVote } from "@/utils/vote-audit";
+import { voteDay, countNearbyVotes, createAuditSnapshot, isPositive, restoreAuditSnapshot, type AuditVote, type TimedVote } from "@/utils/vote-audit";
 import { rankHumors, summarizeImpact } from "@/utils/humor-ranking";
 
 export type { AuditVote } from "@/utils/vote-audit";
@@ -34,8 +35,26 @@ const comparisonColumns = [
 ] as const;
 type ComparisonSortKey = (typeof comparisonColumns)[number]["key"];
 
-export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];studyId:number;isDemo?:boolean}) {
+export function RealVoteAudit({votes: allVotes,studyId,isDemo = false}:{votes:AuditVote[];studyId:number;isDemo?:boolean}) {
   const [tab,setTab] = useState<"charts"|"participants"|"review"|"overview">("charts");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateThrough, setDateThrough] = useState("");
+  const votes = useMemo(() => {
+    if (!dateFrom && !dateThrough) return allVotes;
+    return allVotes.filter(vote => {
+      const day = voteDay(vote.at);
+      return day && (!dateFrom || day >= dateFrom) && (!dateThrough || day <= dateThrough);
+    });
+  }, [allVotes, dateFrom, dateThrough]);
+  const humorLabels = useMemo(() => {
+    const ids = Array.from(new Set(allVotes.map(v => v.caption)));
+    return new Map(ids.map((id, index) => [id, "Humor " + (index + 1)]));
+  }, [allVotes]);
+  const [participantQuery, setParticipantQuery] = useState("");
+  const [participantRule, setParticipantRule] = useState("any");
+  const [voteRule, setVoteRule] = useState("any");
+  const [voteRating, setVoteRating] = useState("any");
+  const [lastBulk, setLastBulk] = useState<{kind:"participants"; ids:string[]} | {kind:"votes"; ids:number[]} | null>(null);
   const [chartPage,setChartPage] = useState(0);
   const [cutoffs, setCutoffs] = useState([1, 0.5, 2]);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -44,14 +63,15 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
   const [removeBurst,setRemoveBurst] = useState(false);
   const [excluded,setExcluded] = useState<number[]>([]);
   const [excludedUsers,setExcludedUsers] = useState<string[]>([]);
+  const fullResults = useRef<HTMLDetailsElement>(null);
   const importInput = useRef<HTMLInputElement>(null);
   const [fileBusy, setFileBusy] = useState(false);
   const [fileStatus, setFileStatus] = useState<{ message: string; error?: boolean }>();
-  const [participantFilter,setParticipantFilter] = useState<"flagged"|"all">("flagged");
+  const [participantFilter,setParticipantFilter] = useState<"flagged"|"all"|"excluded">("flagged");
   const [reviewUser, setReviewUser] = useState<string | null>(null);
   const [query,setQuery] = useState("");
   const [page,setPage] = useState(0);
-  const [reviewFilter,setReviewFilter] = useState<"flagged"|"all"|"excluded">("flagged");
+  const [reviewFilter,setReviewFilter] = useState<"flagged"|"all"|"excluded"|"included">("flagged");
   const [comparisonSort,setComparisonSort] = useState<{key:ComparisonSortKey; direction:"asc"|"desc"}>({key:"humor",direction:"asc"});
   const manual = useMemo(()=>new Set(excluded),[excluded]);
   const timedVotes = useMemo(() => countNearbyVotes(votes), [votes]);
@@ -180,7 +200,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
       if (vote.reasons.length) flagCounts.set(vote.caption, (flagCounts.get(vote.caption) ?? 0) + 1);
     }
     const active = scenarios[activeIndex];
-    return Array.from(originalCounts, ([id, [originalPositive, originalOther]], index) => {
+    return Array.from(originalCounts, ([id, [originalPositive, originalOther]]) => {
       const total = originalPositive + originalOther;
       const [positive, other] = active.counts.get(id) ?? [0, 0];
       const kept = positive + other;
@@ -189,12 +209,12 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
       const beforeRank = originalRanks.get(id)!;
       const afterRank = active.ranks.get(id) ?? null;
       return {
-        id, label: "Humor " + (index + 1), total, originalPositive, positive, kept, before, after, beforeRank, afterRank,
+        id, label: humorLabels.get(id)!, total, originalPositive, positive, kept, before, after, beforeRank, afterRank,
         flagged: flagCounts.get(id) ?? 0, delta: after === null ? null : after - before,
         rankChange: afterRank === null ? null : beforeRank - afterRank,
       };
     });
-  }, [analyzed, scenarios, activeIndex, originalCounts, originalRanks]);
+  }, [analyzed, scenarios, activeIndex, originalCounts, originalRanks, humorLabels]);
   const sortedStats=useMemo(()=>{
     const value=(row:(typeof stats)[number]):number|null=>{
       switch(comparisonSort.key){
@@ -229,15 +249,16 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
   const overallBefore=percent(analyzed.filter(isPositive).length,analyzed.length);
   const overallAfter = scenarios[activeIndex].funny;
   const exportCsv=()=>{
-    const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants","high_frequency_threshold","manual_vote_exclusions"];
-    const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length,burst,excluded.length].map(csvCell).join(","));
+    const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants","high_frequency_threshold","manual_vote_exclusions","period_start_utc","period_end_utc"];
+    const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length,burst,excluded.length,dateFrom,dateThrough].map(csvCell).join(","));
     downloadFile([header.join(","),...lines].join("\r\n"), `study-${studyId}-humor-comparison.csv`, "text/csv;charset=utf-8");
   };
   async function exportSettings() {
     setFileBusy(true);
     setFileStatus(undefined);
     try {
-      const snapshot = await createAuditSnapshot({ studyId, isDemo }, votes, {
+      const snapshot = await createAuditSnapshot({ studyId, isDemo }, allVotes, {
+        dateFrom: dateFrom || undefined, dateThrough: dateThrough || undefined,
         seconds, burst, removeBurst, excludedVotes: excluded, excludedUsers, activeIndex,
         comparisonSeconds: cutoffs.filter((_, i) => i !== activeIndex),
       });
@@ -257,12 +278,16 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
     setFileBusy(true);
     setFileStatus(undefined);
     try {
-      const restored = await restoreAuditSnapshot(await file.text(), { studyId, isDemo }, votes);
+      const restored = await restoreAuditSnapshot(await file.text(), { studyId, isDemo }, allVotes);
       const selected = restored.activeIndex ?? 0;
       const values = [...(restored.comparisonSeconds ?? [0.5, 2])];
       values.splice(selected, 0, restored.seconds);
       setCutoffs(values);
       setActiveIndex(selected);
+      setDateFrom(restored.dateFrom ?? "");
+      setDateThrough(restored.dateThrough ?? "");
+      setLastBulk(null);
+      setChartPage(0);
       setBurst(restored.burst);
       setRemoveBurst(restored.removeBurst);
       setExcluded(restored.excludedVotes);
@@ -275,20 +300,58 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
       setFileBusy(false);
     }
   }
-  const humorLabels = useMemo(() => new Map(stats.map(row => [row.id, row.label])), [stats]);
+
   function viewParticipantVotes(user: string) {
     setReviewUser(user);
+    setVoteRule("any");
+    setVoteRating("any");
     setReviewFilter("all");
     setQuery("");
     setPage(0);
     setTab("review");
   }
+  const matchingParticipants = participants.filter(p => {
+    if (!p.user.toLowerCase().includes(participantQuery.trim().toLowerCase())) return false;
+    if (participantFilter === "flagged" && !p.reasons.length) return false;
+    if (participantFilter === "excluded" && !excludedUserSet.has(p.user)) return false;
+    if (participantRule === "fast") return p.total >= 5 && p.fastShare >= 0.6;
+    if (participantRule === "burst") return p.maxBurst >= burst;
+    if (participantRule === "same") return p.total >= 8 && p.dominantShare >= 0.9;
+    return true;
+  });
   const filtered=analyzed.filter(v=>{
+    if (reviewFilter === "included" && effectiveExcluded.has(v.id)) return false;
+    if (voteRule === "fast" && !fasterThan(v, seconds)) return false;
+    if (voteRule === "burst" && v.nearbyVotes < burst) return false;
+    if (voteRating !== "any" && isPositive(v) !== (voteRating === "up")) return false;
     if (reviewUser !== null && v.user !== reviewUser) return false;
     if(reviewFilter==="flagged" && !v.reasons.length) return false;
     if(reviewFilter==="excluded" && !effectiveExcluded.has(v.id)) return false;
     return !query || [String(v.id),v.user,v.caption,humorLabels.get(v.caption) ?? "",v.value].some(s=>s.toLowerCase().includes(query.toLowerCase()));
   });
+  const newUsers = matchingParticipants.filter(p => !excludedUserSet.has(p.user)).map(p => p.user);
+  const newVotes = filtered.filter(v => !manual.has(v.id)).map(v => v.id);
+  function excludeMatchingUsers() {
+    setExcludedUsers(old => Array.from(new Set([...old, ...newUsers])));
+    setLastBulk({kind: "participants", ids: newUsers});
+  }
+  function excludeMatchingVotes() {
+    setExcluded(old => Array.from(new Set([...old, ...newVotes])));
+    setLastBulk({kind: "votes", ids: newVotes});
+  }
+  function undoBulk() {
+    if (lastBulk?.kind === "votes") {
+      const ids = new Set(lastBulk.ids);
+      setExcluded(old => old.filter(id => !ids.has(id)));
+    } else if (lastBulk?.kind === "participants") {
+      const ids = new Set(lastBulk.ids);
+      setExcludedUsers(old => old.filter(id => !ids.has(id)));
+    }
+    setLastBulk(null);
+  }
+  const detectionSettings = <AuditDetectionSettings seconds={seconds} burst={burst}
+    onSeconds={n => changeCutoff(activeIndex, n)} onBurst={setBurst}/>;
+  const excludedParticipantCount = participants.filter(p => excludedUserSet.has(p.user)).length;
   const pageCount=Math.max(1,Math.ceil(filtered.length/20));
   const current=Math.min(page,pageCount-1);
   const visible=filtered.slice(current*20,current*20+20);
@@ -304,16 +367,29 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
         {([["charts","Charts & comparison"],["participants","Review participants"],["review","Review votes"],["overview","Overview"]] as const).map(([id,label])=><button key={id} onClick={()=>setTab(id)} aria-current={tab===id?"page":undefined} className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${tab===id?"bg-indigo-600 text-white":"bg-white text-slate-600 dark:bg-slate-900 dark:text-slate-300"}`}>{label}</button>)}
       </nav>
 
+      <AuditDateFilter votes={allVotes} from={dateFrom} through={dateThrough} count={votes.length}
+        onRange={(from, through) => {setDateFrom(from); setDateThrough(through); setChartPage(0); setPage(0);}}/>
+      {lastBulk && <div role="status" className="flex items-center justify-between rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2 text-sm text-indigo-900">
+        <span>{lastBulk.ids.length.toLocaleString("en-US")} {lastBulk.kind} added to exclusions.</span>
+        <button onClick={undoBulk} className="rounded px-2 py-1 font-semibold underline">Undo</button>
+      </div>}
       {tab==="charts" && <>
-        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Exclude votes faster than</h2><p className="text-sm text-slate-500">Move the slider. Preview changes instantly; participant exclusions can be controlled in Review participants.</p></div><strong className="rounded-xl bg-indigo-50 px-4 py-2 text-2xl tabular-nums text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">{seconds.toFixed(1)} s</strong></div>
+        <nav aria-label="Chart sections" className="flex flex-wrap gap-x-5 gap-y-2 text-sm font-medium text-indigo-700 dark:text-indigo-300">
+          <a href="#threshold-comparison">Compare thresholds</a><a href="#vote-distribution">Vote distribution</a>
+          <a href="#rank-changes">Ranking changes</a><a href="#item-results" onClick={() => { if (fullResults.current) fullResults.current.open = true; }}>All humor results</a>
+        </nav>
+        <section className="grid gap-6 rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6 lg:grid-cols-2">
+          <div>
+          <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Exclude votes faster than</h2><p className="text-sm text-slate-500">Votes below the active cutoff are excluded from this period.</p></div><strong className="rounded-xl bg-indigo-50 px-4 py-2 text-2xl tabular-nums text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">{seconds.toFixed(1)} s</strong></div>
           <input aria-label="Minimum response time in seconds" type="range" min="0" max="5" step="0.1" value={seconds} onChange={e=>changeCutoff(activeIndex, Number(e.target.value))} className="mt-5 w-full cursor-pointer accent-indigo-600"/>
           <div className="mt-1 flex justify-between text-xs text-slate-500"><span>0 s (no time filter)</span><span>2.5 s</span><span>5 s</span></div>
           <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={removeBurst} onChange={e=>setRemoveBurst(e.target.checked)} className="h-4 w-4 accent-indigo-600"/>Also exclude high-frequency votes (≥ {burst} votes / 60 s)</label>
-          <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
-            {([["Total votes",votes.length],["Flagged participants",flaggedParticipants.length],["Excluded participants",excludedUsers.length],["Excluded votes",effectiveExcluded.size],["Original funny rate",overallBefore],["Filtered funny rate",overallAfter]] as const).map(([label,value])=><div key={label} className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-2xl font-semibold tabular-nums">{value}</p></div>)}
           </div>
-          <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-700">
+          <div className="grid grid-cols-2 gap-3">
+            {([["Remaining votes",included.length],["Excluded votes",effectiveExcluded.size],["Original funny rate",overallBefore],["Filtered funny rate",overallAfter]] as const).map(([label,value])=><div key={label} className="rounded-lg bg-slate-50 p-3 dark:bg-slate-800/60"><p className="text-xs text-slate-500">{label}</p><p className="mt-1 text-2xl font-semibold tabular-nums">{value}</p></div>)}
+          </div>
+        </section>
+        <section id="threshold-comparison" className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
             <h3 className="font-semibold">Compare response-time thresholds</h3>
             <p className="mt-1 text-sm text-slate-500">Change a time to use it immediately. To switch to an existing time, select its radio button.</p>
             <div className="mt-3 overflow-x-auto">
@@ -338,23 +414,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
                 </tbody>
               </table>
             </div>
-            <p className="mt-2 text-xs text-slate-500">Changes are measured in either direction from the unfiltered study ({originalCounts.size} humor items). Items with no remaining votes have no filtered rate or rank and are omitted from both counts.</p>
-          </div>
-        </section>
-
-        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h2 className="text-lg font-semibold">Save or restore a preview</h2>
-              <p className="mt-1 max-w-2xl text-sm text-slate-500">Export the thresholds and selected exclusions. Import the JSON file to restore those settings on the same study and vote data.</p>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" className={button} disabled={fileBusy} onClick={exportSettings}>Export settings</button>
-              <button type="button" className={button} disabled={fileBusy} onClick={()=>importInput.current?.click()}>Import settings</button>
-              <input ref={importInput} type="file" accept=".json,application/json" hidden onChange={importSettings}/>
-            </div>
-          </div>
-          {fileStatus && <p role={fileStatus.error?"alert":"status"} className={`mt-3 text-sm ${fileStatus.error?"text-rose-700 dark:text-rose-300":"text-emerald-700 dark:text-emerald-300"}`}>{fileStatus.message}</p>}
+            <p className="mt-2 text-xs text-slate-500">Changes are measured in either direction from the unfiltered period ({originalCounts.size} humor items). Items with no remaining votes have no filtered rate or rank and are omitted from both counts.</p>
         </section>
 
         <section id="vote-distribution" className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
@@ -402,7 +462,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
           <p className="mt-2 text-xs text-slate-500">Color intensity uses one scale across all three cutoffs and all pages.</p>
         </section>
 
-        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
+        <section id="rank-changes" className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
           <div className="mb-4">
             <p className="text-xs font-semibold uppercase tracking-wider text-indigo-600">At a glance</p>
             <h2 className="mt-1 text-lg font-semibold">Biggest ranking changes after filtering</h2>
@@ -465,10 +525,26 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
           </div>
         </section>
 
-        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-          <div className="flex flex-wrap items-center justify-between gap-3 p-5"><div><h2 className="text-lg font-semibold">Is each humor rated funny?</h2><p className="text-sm text-slate-500">Compare positive rates and rank movement. Click a column heading to sort; click again to reverse. “Insufficient” means no votes remain.</p></div><button className={button} onClick={exportCsv} disabled={!stats.length}>Export results</button></div>
+        <details ref={fullResults} id="item-results" className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
+          <summary className="cursor-pointer px-5 py-4 text-lg font-semibold">All humor results ({stats.length})</summary>
+          <div className="flex flex-wrap items-center justify-between gap-3 px-5 pb-4"><div><p className="text-sm text-slate-500">Compare positive rates and rank movement. Click a column heading to sort; click again to reverse. “Insufficient” means no votes remain.</p></div><button className={button} onClick={exportCsv} disabled={!stats.length}>Export results</button></div>
           <div className="overflow-x-auto"><table className="w-full min-w-[850px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{comparisonColumns.map(({key,label})=><th className="px-3 py-3" key={key} scope="col" aria-sort={comparisonSort.key===key?(comparisonSort.direction==="asc"?"ascending":"descending"):"none"}><button type="button" className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-sm text-left font-semibold hover:text-indigo-600 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 dark:hover:text-indigo-400" onClick={()=>setComparisonSort(old=>({key,direction:old.key===key?(old.direction==="asc"?"desc":"asc"):(key==="humor"?"asc":"desc")}))}>{label}<span aria-hidden="true" className={comparisonSort.key===key?"text-indigo-600 dark:text-indigo-400":"text-slate-400"}>{comparisonSort.key===key?(comparisonSort.direction==="asc"?"↑":"↓"):"↕"}</span></button></th>)}</tr></thead><tbody className="divide-y divide-slate-100 dark:divide-slate-800">{sortedStats.map(s=><tr key={s.id}><td className="px-4 py-3 font-medium" title={s.id}>{s.label}</td><td className="px-4 py-3">{s.before.toFixed(1)}%</td><td className="px-4 py-3 font-semibold">{s.after===null?"N/A":s.after.toFixed(1)+"%"}</td><td className="px-4 py-3">{s.delta===null?"—":(s.delta>0?"+":"")+s.delta.toFixed(1)+" pp"}</td><td className="px-4 py-3">#{s.beforeRank}</td><td className="px-4 py-3">{s.afterRank===null?"N/A":"#"+s.afterRank}</td><td className="px-4 py-3 font-semibold">{s.rankChange===null?"—":s.rankChange>0?"↑ "+s.rankChange:s.rankChange<0?"↓ "+Math.abs(s.rankChange):"No change"}</td><td className="px-4 py-3">{s.kept} / {s.total}</td><td className="px-4 py-3"><span className={`rounded-md px-2 py-1 text-xs font-semibold ${s.after===null?"bg-slate-100 text-slate-600":s.after>=50?"bg-emerald-50 text-emerald-700":"bg-rose-50 text-rose-700"}`}>{s.after===null?"Insufficient":s.after>=50?"Rated funny":"Below 50% funny"}</span></td></tr>)}</tbody></table>{!stats.length&&<p className="p-8 text-center text-sm text-slate-500">No humor ratings available.</p>}</div>
+        </details>
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold">Save or restore a preview</h2>
+              <p className="mt-1 max-w-2xl text-sm text-slate-500">Export the study period, thresholds and selected exclusions. Import the JSON file to restore those settings on the same study and vote data.</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={button} disabled={fileBusy} onClick={exportSettings}>Export settings</button>
+              <button type="button" className={button} disabled={fileBusy} onClick={()=>importInput.current?.click()}>Import settings</button>
+              <input ref={importInput} type="file" accept=".json,application/json" hidden onChange={importSettings}/>
+            </div>
+          </div>
+          {fileStatus && <p role={fileStatus.error?"alert":"status"} className={`mt-3 text-sm ${fileStatus.error?"text-rose-700 dark:text-rose-300":"text-emerald-700 dark:text-emerald-300"}`}>{fileStatus.message}</p>}
         </section>
+
       </>}
 
       {tab==="participants" && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
@@ -476,15 +552,33 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
           <div><h2 className="text-lg font-semibold">Suspicious participant detection</h2>
             <p className="mt-1 max-w-3xl text-sm text-slate-500">Flag participants with at least 60% responses faster than the time threshold (minimum 5 votes), at least {burst} votes within 60 seconds, or at least 90% of votes in one direction (minimum 8 votes). These are review signals, not proof of misconduct.</p>
           </div>
-          <div className="flex flex-wrap gap-2"><button className={button} disabled={!flaggedParticipants.length} onClick={()=>setExcludedUsers(old=>Array.from(new Set([...old,...flaggedParticipants.map(p=>p.user)])))}>Exclude flagged participants</button><button className={button} disabled={!excludedUsers.length} onClick={()=>setExcludedUsers([])}>Restore participants</button></div>
         </div>
-        <div className="flex flex-wrap items-center gap-3 border-y border-slate-100 p-4 dark:border-slate-800">
-          <button className={button+(participantFilter==="flagged"?" bg-indigo-50 text-indigo-700":"")} onClick={()=>setParticipantFilter("flagged")}>Flagged ({flaggedParticipants.length})</button>
-          <button className={button+(participantFilter==="all"?" bg-indigo-50 text-indigo-700":"")} onClick={()=>setParticipantFilter("all")}>All participants ({participants.length})</button>
-          <span className="ml-auto text-sm text-slate-500">{excludedUsers.length} participants excluded; original study records unchanged</span>
+        {detectionSettings}
+        <div className="flex flex-wrap items-end gap-3 border-y border-slate-100 p-4 dark:border-slate-800">
+          <label className="grid gap-1 text-xs font-medium">Participants
+            <select className={filterInput} value={participantFilter} onChange={e => setParticipantFilter(e.target.value as typeof participantFilter)}>
+              <option value="flagged">Flagged ({flaggedParticipants.length})</option><option value="all">All participants ({participants.length})</option>
+              <option value="excluded">Excluded ({excludedParticipantCount})</option>
+            </select>
+          </label>
+          <label className="grid gap-1 text-xs font-medium">Participant flag
+            <select className={filterInput} value={participantRule} onChange={e => setParticipantRule(e.target.value)}>
+              <option value="any">Any flag</option><option value="fast">Mostly fast responses</option>
+              <option value="burst">High-frequency burst</option><option value="same">Mostly one direction</option>
+            </select>
+          </label>
+          <label className="grid gap-1 text-xs font-medium">Participant ID
+            <input className={filterInput} type="search" value={participantQuery} placeholder="Search participants" onChange={e => setParticipantQuery(e.target.value)}/>
+          </label>
         </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+          <span className="text-sm">{matchingParticipants.length} matching participants</span>
+          <div className="flex flex-wrap gap-2"><button className={button} disabled={!newUsers.length} onClick={excludeMatchingUsers}>Exclude all matching participants ({matchingParticipants.length})</button>
+          <button className={button} disabled={!excludedUsers.length} onClick={() => {setExcludedUsers([]); setLastBulk(null);}}>Restore all participants</button></div>
+        </div>
+        <p className="px-4 pb-3 text-xs text-slate-500">Excluding a participant excludes all of their votes across study dates.</p>
         <div className="overflow-x-auto"><table className="w-full min-w-[920px] text-left text-sm"><thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>{["Participant","Votes","Fast votes","Max in 60 s","Same-direction votes","Detection reasons","Exclude participant"].map(h=><th key={h} className="px-3 py-3">{h}</th>)}</tr></thead>
-          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{participants.filter(p=>participantFilter==="all"||p.reasons.length).map(p=><tr key={p.user} className={excludedUsers.includes(p.user)?"bg-amber-50/60 dark:bg-amber-900/10":""}>
+          <tbody className="divide-y divide-slate-100 dark:divide-slate-800">{matchingParticipants.map(p=><tr key={p.user} className={excludedUsers.includes(p.user)?"bg-amber-50/60 dark:bg-amber-900/10":""}>
             <td className="sticky left-0 z-10 bg-white px-3 py-3 dark:bg-slate-900">
               <span className="block max-w-32 truncate font-mono text-xs" title={p.user}>{p.user}</span>
               <button className="py-1 text-xs font-medium text-indigo-700 underline dark:text-indigo-300" aria-label={`View votes for ${p.user}`} onClick={() => viewParticipantVotes(p.user)}>View votes</button>
@@ -492,28 +586,39 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
             <td className="px-3 py-3">{p.total}</td><td className="px-3 py-3">{p.fast} ({(100*p.fastShare).toFixed(0)}%)</td>
             <td className="px-3 py-3">{p.maxBurst}</td><td className="px-3 py-3">{(100*p.dominantShare).toFixed(0)}%</td>
             <td className="px-3 py-3 text-amber-700 dark:text-amber-300">{p.reasons.join("; ")||"No rule triggered"}</td>
-            <td className="px-3 py-3"><label className="flex items-center gap-2"><input aria-label={"Exclude participant "+p.user} type="checkbox" checked={excludedUsers.includes(p.user)} onChange={e=>setExcludedUsers(old=>e.target.checked?[...old,p.user]:old.filter(id=>id!==p.user))}/>Exclude all votes</label>
+            <td className="px-3 py-3"><label className="flex items-center gap-2"><input aria-label={"Exclude participant "+p.user} type="checkbox" checked={excludedUsers.includes(p.user)} onChange={e=>{const checked=e.target.checked; setLastBulk(null); setExcludedUsers(old=>checked?[...old,p.user]:old.filter(id=>id!==p.user));}}/>Exclude all votes</label>
               <span className="mt-1 block text-xs text-slate-500">{excludedUserSet.has(p.user) ? "Participant excluded" : `${remainingByUser.get(p.user) ?? 0} additional votes`}</span>
             </td>
           </tr>)}</tbody></table></div>
-        {participantFilter==="flagged"&&!flaggedParticipants.length&&<p className="p-8 text-center text-sm text-slate-500">No participants meet the current detection rules. Adjust the time or frequency thresholds in Charts or Overview.</p>}
+        {!matchingParticipants.length&&<p className="p-8 text-center text-sm text-slate-500">No participants match these filters.</p>}
       </section>}
 
       {tab==="review" && <section className="overflow-hidden rounded-xl border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3 p-5"><div><h2 className="text-lg font-semibold">Review individual votes</h2><p className="text-sm text-slate-500">Status shows whether a vote counts in the charts. Manual exclusions apply alongside the current filters.</p></div><button className={button} onClick={()=>setExcluded([])}>Reset manual exclusions</button></div>
+        <div className="flex flex-wrap items-center justify-between gap-3 p-5"><div><h2 className="text-lg font-semibold">Review individual votes</h2><p className="text-sm text-slate-500">Status shows whether a vote counts in the charts. Manual exclusions apply alongside the current filters.</p></div><button className={button} disabled={!excluded.length} onClick={()=>{setLastBulk(null);setExcluded([]);}}>Reset manual exclusions</button></div>
+        {detectionSettings}
         {reviewUser !== null && <div className="flex flex-wrap items-center gap-3 px-5 pb-3 text-sm">
           <span className="rounded bg-indigo-50 px-2 py-1 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">Participant: {reviewUser}</span>
           <button className={button} onClick={() => { setReviewUser(null); setPage(0); }}>Clear participant filter</button>
         </div>}
         <div className="flex flex-wrap gap-3 border-y border-slate-100 p-4 dark:border-slate-800">
-          {(["flagged","all","excluded"] as const).map(id=><button key={id} className={button+(reviewFilter===id?" bg-indigo-50 text-indigo-700":"")} onClick={()=>{setReviewFilter(id);setPage(0)}}>{id==="flagged"?"Needs review":id==="all"?"All votes":"Excluded"}</button>)}
+          {(["flagged","all","included","excluded"] as const).map(id=><button key={id} className={button+(reviewFilter===id?" bg-indigo-50 text-indigo-700":"")} onClick={()=>{setReviewFilter(id);setPage(0)}}>{id==="flagged"?"Needs review":id==="all"?"All votes":id==="included"?"Included":"Excluded"}</button>)}
+          <label className="flex items-center gap-2 text-sm">Vote flag<select className={filterInput} value={voteRule} onChange={e => {setVoteRule(e.target.value); setPage(0);}}>
+            <option value="any">Any flag</option><option value="fast">Fast response</option><option value="burst">High frequency</option>
+          </select></label>
+          <label className="flex items-center gap-2 text-sm">Vote direction<select className={filterInput} value={voteRating} onChange={e => {setVoteRating(e.target.value); setPage(0);}}>
+            <option value="any">Any rating</option><option value="up">Vote Up</option><option value="down">Vote Down</option>
+          </select></label>
           <input aria-label="Search votes" value={query} onChange={e=>{setQuery(e.target.value);setPage(0)}} placeholder="Search ID or rating…" className="ml-auto rounded-lg border border-slate-200 px-3 py-2 text-sm dark:bg-slate-900"/>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
+          <span className="text-sm">{filtered.length.toLocaleString("en-US")} votes across all matching pages</span>
+          <button className={button} disabled={!newVotes.length} onClick={excludeMatchingVotes}>Exclude all matching votes ({filtered.length})</button>
         </div>
         <div className="overflow-x-auto">
           <table className="w-full min-w-[880px] text-left text-sm">
             <thead className="bg-slate-50 text-xs uppercase text-slate-500 dark:bg-slate-800"><tr>
               <th scope="col" className="sticky left-0 z-10 bg-slate-50 px-3 py-3 dark:bg-slate-800">Humor</th>
-              {["Vote", "Participant", "Rating", "Response time", "Review flags", "Status", "Manual exclusion"].map(h => <th key={h} scope="col" className="px-3 py-3">{h}</th>)}
+              {["Vote", "Date (UTC)", "Participant", "Rating", "Response time", "Review flags", "Status", "Manual exclusion"].map(h => <th key={h} scope="col" className="px-3 py-3">{h}</th>)}
             </tr></thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
               {visible.map(v => {
@@ -522,6 +627,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
                 return <tr key={v.id}>
                   <th scope="row" className="sticky left-0 z-10 whitespace-nowrap bg-white px-3 py-3 font-medium dark:bg-slate-900" title={v.caption}>{humorLabels.get(v.caption)}</th>
                   <td className="px-3 py-3">#{v.id}</td>
+                  <td className="whitespace-nowrap px-3 py-3 tabular-nums">{voteDay(v.at) || "Unknown"}</td>
                   <td className="px-3 py-3"><span className="block max-w-32 truncate font-mono text-xs" title={v.user}>{v.user}</span></td>
                   <td className="px-3 py-3">{v.value}</td>
                   <td className="px-3 py-3">{v.timeMs === null ? "N/A" : (v.timeMs / 1000).toFixed(2) + " s"}</td>
@@ -530,7 +636,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
                     <span className={reasons.length ? "font-semibold text-amber-800 dark:text-amber-300" : "font-medium text-emerald-700 dark:text-emerald-300"}>{reasons.length ? "Excluded" : "Included"}</span>
                     {reasons.map(reason => <span key={reason} className="block text-xs text-slate-600 dark:text-slate-300">{reason}</span>)}
                   </td>
-                  <td className="px-3 py-3"><input aria-label={`Exclude vote ${v.id}`} type="checkbox" checked={manual.has(v.id)} onChange={() => setExcluded(old => old.includes(v.id) ? old.filter(id => id !== v.id) : [...old, v.id])}/></td>
+                  <td className="px-3 py-3"><input aria-label={`Exclude vote ${v.id}`} type="checkbox" checked={manual.has(v.id)} onChange={() => {setLastBulk(null); setExcluded(old => old.includes(v.id) ? old.filter(id => id !== v.id) : [...old, v.id]);}}/></td>
                 </tr>;
               })}
             </tbody>
@@ -540,7 +646,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
         <div className="flex items-center justify-between p-4 text-sm"><span>{filtered.length} matching votes</span><div className="flex items-center gap-3"><button className={button} disabled={current===0} onClick={()=>setPage(p=>p-1)}>Previous</button><span>{current+1} / {pageCount}</span><button className={button} disabled={current+1>=pageCount} onClick={()=>setPage(p=>p+1)}>Next</button></div></div>
       </section>}
 
-      {tab==="overview" && <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{([["Total votes",votes.length],["Flagged votes",flagged.length],["Flagged participants",flaggedParticipants.length],["Excluded votes",effectiveExcluded.size],["Included votes",included.length]] as const).map(([label,n])=><div key={label} className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-3xl font-semibold">{n}</p></div>)}<div className="col-span-full rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"><h2 className="font-semibold">Detection settings</h2><label className="mt-3 block text-sm">High-frequency threshold: {burst} votes in 60 seconds<input className="mt-2 block w-full accent-indigo-600" type="range" min="3" max="20" step="1" value={burst} onChange={e=>setBurst(Number(e.target.value))}/></label></div></section>}
+      {tab==="overview" && <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{([["Total votes",votes.length],["Flagged votes",flagged.length],["Flagged participants",flaggedParticipants.length],["Excluded votes",effectiveExcluded.size],["Included votes",included.length]] as const).map(([label,n])=><div key={label} className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-3xl font-semibold">{n}</p></div>)}</section>}
       <p className="pb-5 text-xs text-slate-500">All filtering, including participant exclusions, is a temporary analysis preview. Original votes remain unchanged. Flagged patterns require researcher review. {isDemo?"All records shown here are synthetic test data.":""}</p>
     </div>
   </main>;
