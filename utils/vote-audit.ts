@@ -13,6 +13,7 @@ const settingsSchema = z.strictObject({
   seconds: z.number().min(0).max(5).multipleOf(0.1),
   burst: z.number().int().min(3).max(20),
   removeBurst: z.boolean(),
+  activeIndex: z.number().int().min(0).max(2).optional(),
   comparisonSeconds: z.array(z.number().min(0).max(5).multipleOf(0.1)).length(2).optional(),
   excludedVotes: z.array(z.number().int()),
   excludedUsers: z.array(z.string()),

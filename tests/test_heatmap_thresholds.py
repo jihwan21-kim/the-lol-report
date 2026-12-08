@@ -33,10 +33,10 @@ class HeatmapThresholdTest(unittest.TestCase):
             page.get_by_role("button", name="Show previous 20 humors").click()
             expect(heatmap.get_by_role("rowheader").first).to_have_text("Humor 61")
 
-            heatmap.get_by_label("Heatmap Compare 1").select_option("1")
-            expect(summary.get_by_label("Summary Compare 1")).to_have_value("1")
-            summary.get_by_label("Summary Compare 2").select_option("1")
-            expect(heatmap.get_by_label("Heatmap Compare 2")).to_have_value("1")
+            heatmap.get_by_label("Heatmap Threshold 2 seconds").select_option("1")
+            expect(summary.get_by_label("Summary Threshold 2 seconds")).to_have_value("1")
+            summary.get_by_label("Summary Threshold 3 seconds").select_option("1")
+            expect(heatmap.get_by_label("Heatmap Threshold 3 seconds")).to_have_value("1")
             page.get_by_role("checkbox", name="Also exclude high-frequency").check()
             for row in rows():
                 self.assertEqual(row[:2], row[2:4])

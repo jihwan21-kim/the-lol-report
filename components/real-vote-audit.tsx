@@ -37,8 +37,9 @@ type ComparisonSortKey = (typeof comparisonColumns)[number]["key"];
 export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];studyId:number;isDemo?:boolean}) {
   const [tab,setTab] = useState<"charts"|"participants"|"review"|"overview">("charts");
   const [chartPage,setChartPage] = useState(0);
-  const [seconds,setSeconds] = useState(1);
-  const [comparisonSeconds, setComparisonSeconds] = useState([0.5, 2]);
+  const [cutoffs, setCutoffs] = useState([1, 0.5, 2]);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const seconds = cutoffs[activeIndex];
   const [burst,setBurst] = useState(8);
   const [removeBurst,setRemoveBurst] = useState(false);
   const [excluded,setExcluded] = useState<number[]>([]);
@@ -128,9 +129,9 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
   }, [votes]);
   const originalRanks = useMemo(() => rankHumors(originalCounts), [originalCounts]);
   const scenarios = useMemo(() => {
-    const retained = [included, ...comparisonSeconds.map(value =>
-      retainedAtThreshold(analyzed, fixedExclusions, value)
-    )];
+    const retained = cutoffs.map((value, index) =>
+      index === activeIndex ? included : retainedAtThreshold(analyzed, fixedExclusions, value)
+    );
     return retained.map(rows => {
       const counts = new Map<string, [number, number]>();
       let positive = 0;
@@ -145,30 +146,40 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
       }
       return { ...summarizeImpact(originalCounts, originalRanks, counts), counts, peak, kept: rows.length, funny: percent(positive, rows.length) };
     });
-  }, [included, comparisonSeconds, analyzed, fixedExclusions, originalCounts, originalRanks]);
-  function comparisonSelector(index: number, location: string) {
-    const cutoff = comparisonSeconds[index];
-    return <span className="inline-flex flex-wrap items-center justify-center gap-2"><select aria-label={`${location} Compare ${index + 1}`} value={comparisonSeconds[index]}
-      className="rounded border bg-white px-1 py-1 tabular-nums dark:bg-slate-900"
-      onChange={event => {
-        const next = Number(event.target.value);
-        setComparisonSeconds(previous => previous.map((old, i) => i === index ? next : old));
-      }}>
-      {thresholdChoices.map(choice => <option key={choice} value={choice}>{choice.toFixed(1)} s</option>)}
-    </select>
-      <button type="button" className={button + " bg-white dark:bg-slate-900"} disabled={cutoff === seconds}
-        onClick={() => {
-          setComparisonSeconds(previous => previous.map((old, i) => i === index ? seconds : old));
-          setSeconds(cutoff);
-        }}>Apply {cutoff.toFixed(1)} s</button>
-    </span>;
+  }, [included, cutoffs, activeIndex, analyzed, fixedExclusions, originalCounts, originalRanks]);
+  function changeCutoff(index: number, value: number) {
+    setCutoffs(previous => previous.map((old, i) => i === index ? value : old));
+    setActiveIndex(index);
+  }
+  function thresholdHeaders(location: "Summary" | "Heatmap") {
+    const heatmap = location === "Heatmap";
+    return cutoffs.map((cutoff, index) => {
+      const selected = index === activeIndex;
+      const label = `Threshold ${index + 1}`;
+      return <th key={index} scope={heatmap ? "colgroup" : "col"} colSpan={heatmap ? 2 : 1}
+        className={`rounded px-2 py-2 ${selected ? "bg-indigo-50 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200" : "bg-slate-50 dark:bg-slate-800"}`}>
+        <label className="mb-1 inline-flex cursor-pointer items-center gap-1.5">
+          <input type="radio" name={`${location}-active-threshold`} checked={selected}
+            aria-label={`Use ${label} in ${location}`} onChange={() => setActiveIndex(index)} className="accent-indigo-600"/>
+          {label}
+        </label>
+        <div className="flex flex-wrap items-center justify-center gap-1">
+          <select aria-label={`${location} ${label} seconds`} value={cutoff}
+            className="rounded border bg-white px-1 py-1 tabular-nums dark:bg-slate-900"
+            onChange={event => changeCutoff(index, Number(event.target.value))}>
+            {thresholdChoices.map(choice => <option key={choice} value={choice}>{choice.toFixed(1)} s</option>)}
+          </select>
+          {selected && <span className="text-xs font-semibold">Active</span>}
+        </div>
+      </th>;
+    });
   }
   const stats=useMemo(()=>{
     const flagCounts = new Map<string, number>();
     for (const vote of analyzed) {
       if (vote.reasons.length) flagCounts.set(vote.caption, (flagCounts.get(vote.caption) ?? 0) + 1);
     }
-    const active = scenarios[0];
+    const active = scenarios[activeIndex];
     return Array.from(originalCounts, ([id, [originalPositive, originalOther]], index) => {
       const total = originalPositive + originalOther;
       const [positive, other] = active.counts.get(id) ?? [0, 0];
@@ -183,7 +194,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
         rankChange: afterRank === null ? null : beforeRank - afterRank,
       };
     });
-  }, [analyzed, scenarios, originalCounts, originalRanks]);
+  }, [analyzed, scenarios, activeIndex, originalCounts, originalRanks]);
   const sortedStats=useMemo(()=>{
     const value=(row:(typeof stats)[number]):number|null=>{
       switch(comparisonSort.key){
@@ -216,7 +227,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
   const chartStart=currentChartPage*chartPageSize;
   const shownStats=stats.slice(chartStart,chartStart+chartPageSize);
   const overallBefore=percent(analyzed.filter(isPositive).length,analyzed.length);
-  const overallAfter = scenarios[0].funny;
+  const overallAfter = scenarios[activeIndex].funny;
   const exportCsv=()=>{
     const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants","high_frequency_threshold","manual_vote_exclusions"];
     const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length,burst,excluded.length].map(csvCell).join(","));
@@ -226,7 +237,10 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
     setFileBusy(true);
     setFileStatus(undefined);
     try {
-      const snapshot = await createAuditSnapshot({ studyId, isDemo }, votes, { seconds, burst, removeBurst, excludedVotes: excluded, excludedUsers, comparisonSeconds });
+      const snapshot = await createAuditSnapshot({ studyId, isDemo }, votes, {
+        seconds, burst, removeBurst, excludedVotes: excluded, excludedUsers, activeIndex,
+        comparisonSeconds: cutoffs.filter((_, i) => i !== activeIndex),
+      });
       downloadFile(JSON.stringify(snapshot, null, 2), `${isDemo ? "demo" : `study-${studyId}`}-vote-audit.json`, "application/json");
       setFileStatus({ message: "Preview settings exported." });
     } catch {
@@ -244,8 +258,11 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
     setFileStatus(undefined);
     try {
       const restored = await restoreAuditSnapshot(await file.text(), { studyId, isDemo }, votes);
-      setSeconds(restored.seconds);
-      setComparisonSeconds(restored.comparisonSeconds ?? [0.5, 2]);
+      const selected = restored.activeIndex ?? 0;
+      const values = [...(restored.comparisonSeconds ?? [0.5, 2])];
+      values.splice(selected, 0, restored.seconds);
+      setCutoffs(values);
+      setActiveIndex(selected);
       setBurst(restored.burst);
       setRemoveBurst(restored.removeBurst);
       setExcluded(restored.excludedVotes);
@@ -290,7 +307,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
       {tab==="charts" && <>
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
           <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">Exclude votes faster than</h2><p className="text-sm text-slate-500">Move the slider. Preview changes instantly; participant exclusions can be controlled in Review participants.</p></div><strong className="rounded-xl bg-indigo-50 px-4 py-2 text-2xl tabular-nums text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300">{seconds.toFixed(1)} s</strong></div>
-          <input aria-label="Minimum response time in seconds" type="range" min="0" max="5" step="0.1" value={seconds} onChange={e=>setSeconds(Number(e.target.value))} className="mt-5 w-full cursor-pointer accent-indigo-600"/>
+          <input aria-label="Minimum response time in seconds" type="range" min="0" max="5" step="0.1" value={seconds} onChange={e=>changeCutoff(activeIndex, Number(e.target.value))} className="mt-5 w-full cursor-pointer accent-indigo-600"/>
           <div className="mt-1 flex justify-between text-xs text-slate-500"><span>0 s (no time filter)</span><span>2.5 s</span><span>5 s</span></div>
           <label className="mt-4 flex items-center gap-2 text-sm"><input type="checkbox" checked={removeBurst} onChange={e=>setRemoveBurst(e.target.checked)} className="h-4 w-4 accent-indigo-600"/>Also exclude high-frequency votes (≥ {burst} votes / 60 s)</label>
           <div className="mt-5 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -298,18 +315,13 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
           </div>
           <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-700">
             <h3 className="font-semibold">Compare response-time thresholds</h3>
-            <p className="mt-1 text-sm text-slate-500">Choose two cutoffs to preview. Apply one to update the slider, rankings and vote review. The previous active cutoff stays available for comparison.</p>
+            <p className="mt-1 text-sm text-slate-500">Change a time to use it immediately. To switch to an existing time, select its radio button.</p>
             <div className="mt-3 overflow-x-auto">
               <table aria-label="Response-time threshold comparison" className="w-full min-w-[480px] text-left text-sm tabular-nums">
                 <thead className="bg-slate-50 dark:bg-slate-800">
                   <tr>
                     <th scope="col" className="p-3">Measure</th>
-                    <th scope="col" className="p-3 text-indigo-600 dark:text-indigo-300">Active · {seconds.toFixed(1)} s</th>
-                    {comparisonSeconds.map((_, index) => <th scope="col" key={index} className="p-3">
-                      <div className="flex flex-wrap items-center gap-2">Compare {index + 1}
-                        {comparisonSelector(index, "Summary")}
-                      </div>
-                    </th>)}
+                    {thresholdHeaders("Summary")}
                   </tr>
                 </thead>
                 <tbody>
@@ -367,12 +379,7 @@ export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];
               <thead>
                 <tr>
                   <th rowSpan={2} scope="col" className="sticky left-0 z-10 bg-white px-1 text-left dark:bg-slate-900">Humor</th>
-                  <th colSpan={2} scope="colgroup" className="rounded bg-indigo-50 py-2 text-indigo-800 dark:bg-indigo-950 dark:text-indigo-200">
-                    Active <span className="block">{seconds.toFixed(1)} s</span>
-                  </th>
-                  {comparisonSeconds.map((_, i) => <th key={i} colSpan={2} scope="colgroup" className="rounded bg-slate-50 py-2 dark:bg-slate-800">
-                    <span className="mb-1 block">Compare {i + 1}</span>{comparisonSelector(i, "Heatmap")}
-                  </th>)}
+                  {thresholdHeaders("Heatmap")}
                 </tr>
                 <tr>{scenarios.map((_, i) => ratings.map((rating, direction) =>
                   <th key={i + rating} scope="col" className={direction === 0 ? "text-blue-700 dark:text-blue-300" : "text-orange-800 dark:text-orange-300"}>{rating}</th>
