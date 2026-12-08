@@ -1,17 +1,26 @@
 "use client";
 
 import { fasterThan, retainedAtThreshold } from "@/utils/vote-threshold";
-import { useMemo, useState } from "react";
+import { type ChangeEvent, useMemo, useRef, useState } from "react";
+import { countNearbyVotes, createAuditSnapshot, isPositive, restoreAuditSnapshot, type AuditVote, type TimedVote } from "@/utils/vote-audit";
+import { rankHumors, summarizeImpact } from "@/utils/humor-ranking";
 
-export type AuditVote = { id:number; user:string; caption:string; value:string; timeMs:number|null; at:string };
-type Vote = AuditVote & { reasons:string[] };
+export type { AuditVote } from "@/utils/vote-audit";
+type Vote = TimedVote & { reasons:string[] };
 type ParticipantRisk = { user:string; total:number; fast:number; fastShare:number; maxBurst:number; dominantShare:number; reasons:string[] };
-const isPositive = (v:AuditVote) => ["funny","very funny","up","vote up","1"].includes(v.value.toLowerCase());
 const ratings = ["Vote Up", "Vote Down"] as const;
 const thresholdChoices = Array.from({ length: 51 }, (_, step) => step / 10);
 const percent = (n:number,d:number) => d ? (n/d*100).toFixed(1)+"%" : "N/A";
 const csvCell = (v:string|number|null) => '"' + String(v ?? "").replace(/"/g,'""') + '"';
 const button = "rounded-lg border border-slate-200 px-3 py-2 text-sm font-medium hover:bg-slate-50 disabled:opacity-40 dark:border-slate-700 dark:hover:bg-slate-800";
+function downloadFile(contents: string, filename: string, type: string) {
+  const url = URL.createObjectURL(new Blob([contents], { type }));
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 0);
+}
 const comparisonColumns = [
   { key: "humor", label: "Humor" },
   { key: "original", label: "Original funny %" },
@@ -25,7 +34,7 @@ const comparisonColumns = [
 ] as const;
 type ComparisonSortKey = (typeof comparisonColumns)[number]["key"];
 
-export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}) {
+export function RealVoteAudit({votes,studyId,isDemo = false}:{votes:AuditVote[];studyId:number;isDemo?:boolean}) {
   const [tab,setTab] = useState<"charts"|"participants"|"review"|"overview">("charts");
   const [chartPage,setChartPage] = useState(0);
   const [seconds,setSeconds] = useState(1);
@@ -34,6 +43,9 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
   const [removeBurst,setRemoveBurst] = useState(false);
   const [excluded,setExcluded] = useState<number[]>([]);
   const [excludedUsers,setExcludedUsers] = useState<string[]>([]);
+  const importInput = useRef<HTMLInputElement>(null);
+  const [fileBusy, setFileBusy] = useState(false);
+  const [fileStatus, setFileStatus] = useState<{ message: string; error?: boolean }>();
   const [participantFilter,setParticipantFilter] = useState<"flagged"|"all">("flagged");
   const [reviewUser, setReviewUser] = useState<string | null>(null);
   const [query,setQuery] = useState("");
@@ -41,23 +53,13 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
   const [reviewFilter,setReviewFilter] = useState<"flagged"|"all"|"excluded">("flagged");
   const [comparisonSort,setComparisonSort] = useState<{key:ComparisonSortKey; direction:"asc"|"desc"}>({key:"humor",direction:"asc"});
   const manual = useMemo(()=>new Set(excluded),[excluded]);
-  const analyzed = useMemo<Vote[]>(()=>{
-    const byUser=new Map<string,number[]>();
-    for(const v of votes) {
-      const t=Date.parse(v.at);
-      if(!Number.isFinite(t)) continue;
-      byUser.set(v.user,[...(byUser.get(v.user)??[]),t]);
-    }
-    return votes.map(v=>{
-      const t=Date.parse(v.at);
-      const frequency=Number.isFinite(t) ? (byUser.get(v.user)??[]).filter(x=>Math.abs(x-t)<=30000).length : 0;
-      const reasons=[
-        ...(fasterThan(v, seconds) ? ["Fast response"]:[]),
-        ...(frequency>=burst ? ["High frequency"]:[])
-      ];
-      return {...v,reasons};
-    });
-  },[votes,seconds,burst]);
+  const timedVotes = useMemo(() => countNearbyVotes(votes), [votes]);
+  const analyzed = useMemo(() => timedVotes.map(vote => {
+    const reasons: string[] = [];
+    if (fasterThan(vote, seconds)) reasons.push(`Response time ${((vote.timeMs ?? 0) / 1000).toFixed(3)} s · below ${seconds.toFixed(1)} s`);
+    if (vote.nearbyVotes >= burst) reasons.push(`${vote.nearbyVotes} votes within 30 s either side · cutoff ${burst}`);
+    return { ...vote, reasons };
+  }), [timedVotes, seconds, burst]);
   const flagged=analyzed.filter(v=>v.reasons.length>0);
   // A participant is a review candidate when they exhibit sustained fast votes,
   // a 60-second voting burst, or nearly identical vote directions.
@@ -82,9 +84,9 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
         maxBurst=Math.max(maxBurst,end-start+1);
       }
       const reasons=[
-        ...(total>=5 && seconds>0 && fastShare>=0.6 ? ["≥60% fast votes"]:[]),
-        ...(maxBurst>=burst ? ["High-frequency burst"]:[]),
-        ...(total>=8 && dominantShare>=0.9 ? ["≥90% same vote direction"]:[])
+        ...(total>=5 && seconds>0 && fastShare>=0.6 ? [`${fast}/${total} votes below ${seconds.toFixed(1)} s · cutoff 60% (min. 5 votes)`]:[]),
+        ...(maxBurst>=burst ? [`${maxBurst} votes in 60 s · cutoff ${burst}`]:[]),
+        ...(total>=8 && dominantShare>=0.9 ? [`${Math.max(positive,total-positive)}/${total} votes in one direction · cutoff 90% (min. 8 votes)`]:[])
       ];
       return {user,total,fast,fastShare,maxBurst,dominantShare,reasons};
     }).sort((a,b)=>b.reasons.length-a.reasons.length||b.total-a.total||a.user.localeCompare(b.user));
@@ -97,11 +99,11 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
       const reasons: string[] = [];
       if (manual.has(vote.id)) reasons.push("Manually excluded");
       if (excludedUserSet.has(vote.user)) reasons.push("Participant excluded");
-      if (removeBurst && vote.reasons.includes("High frequency")) reasons.push("High-frequency filter");
+      if (removeBurst && vote.nearbyVotes >= burst) reasons.push("High-frequency filter");
       if (reasons.length) byVote.set(vote.id, reasons);
     }
     return byVote;
-  }, [manual, excludedUserSet, analyzed, removeBurst]);
+  }, [manual, excludedUserSet, analyzed, removeBurst, burst]);
   const fixedExclusions = useMemo(() => new Set(fixedReasons.keys()), [fixedReasons]);
   const included = useMemo(() => retainedAtThreshold(analyzed, fixedExclusions, seconds),
     [analyzed, fixedExclusions, seconds]);
@@ -115,6 +117,16 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     for (const vote of included) ids.delete(vote.id);
     return ids;
   }, [analyzed, included]);
+  const originalCounts = useMemo(() => {
+    const counts = new Map<string, [number, number]>();
+    for (const vote of votes) {
+      const pair = counts.get(vote.caption) ?? [0, 0];
+      pair[isPositive(vote) ? 0 : 1]++;
+      counts.set(vote.caption, pair);
+    }
+    return counts;
+  }, [votes]);
+  const originalRanks = useMemo(() => rankHumors(originalCounts), [originalCounts]);
   const scenarios = useMemo(() => {
     const retained = [included, ...comparisonSeconds.map(value =>
       retainedAtThreshold(analyzed, fixedExclusions, value)
@@ -131,39 +143,47 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
         if (direction === 0) positive++;
         peak = Math.max(peak, pair[direction]);
       }
-      return { counts, peak, kept: rows.length, funny: percent(positive, rows.length) };
+      return { ...summarizeImpact(originalCounts, originalRanks, counts), counts, peak, kept: rows.length, funny: percent(positive, rows.length) };
     });
-  }, [included, comparisonSeconds, analyzed, fixedExclusions]);
+  }, [included, comparisonSeconds, analyzed, fixedExclusions, originalCounts, originalRanks]);
   function comparisonSelector(index: number, location: string) {
-    return <select aria-label={`${location} Compare ${index + 1}`} value={comparisonSeconds[index]}
+    const cutoff = comparisonSeconds[index];
+    return <span className="inline-flex flex-wrap items-center justify-center gap-2"><select aria-label={`${location} Compare ${index + 1}`} value={comparisonSeconds[index]}
       className="rounded border bg-white px-1 py-1 tabular-nums dark:bg-slate-900"
       onChange={event => {
         const next = Number(event.target.value);
         setComparisonSeconds(previous => previous.map((old, i) => i === index ? next : old));
       }}>
       {thresholdChoices.map(choice => <option key={choice} value={choice}>{choice.toFixed(1)} s</option>)}
-    </select>;
+    </select>
+      <button type="button" className={button + " bg-white dark:bg-slate-900"} disabled={cutoff === seconds}
+        onClick={() => {
+          setComparisonSeconds(previous => previous.map((old, i) => i === index ? seconds : old));
+          setSeconds(cutoff);
+        }}>Apply {cutoff.toFixed(1)} s</button>
+    </span>;
   }
   const stats=useMemo(()=>{
-    const groups=new Map<string,Vote[]>();
-    for(const v of analyzed) groups.set(v.caption,[...(groups.get(v.caption)??[]),v]);
-    const base=Array.from(groups,([id,rows],index)=>{
-      const kept=rows.filter(v=>!effectiveExcluded.has(v.id));
-      const originalPositive = rows.filter(isPositive).length;
-      const before = 100 * originalPositive / rows.length;
-      const positive = kept.filter(isPositive).length;
-      const after=kept.length ? 100*positive/kept.length : null;
-      return {id,label:"Humor "+(index+1),total:rows.length,originalPositive,positive,kept:kept.length,flagged:rows.filter(v=>v.reasons.length).length,before,after,delta:after===null?null:after-before};
+    const flagCounts = new Map<string, number>();
+    for (const vote of analyzed) {
+      if (vote.reasons.length) flagCounts.set(vote.caption, (flagCounts.get(vote.caption) ?? 0) + 1);
+    }
+    const active = scenarios[0];
+    return Array.from(originalCounts, ([id, [originalPositive, originalOther]], index) => {
+      const total = originalPositive + originalOther;
+      const [positive, other] = active.counts.get(id) ?? [0, 0];
+      const kept = positive + other;
+      const before = 100 * originalPositive / total;
+      const after = kept ? 100 * positive / kept : null;
+      const beforeRank = originalRanks.get(id)!;
+      const afterRank = active.ranks.get(id) ?? null;
+      return {
+        id, label: "Humor " + (index + 1), total, originalPositive, positive, kept, before, after, beforeRank, afterRank,
+        flagged: flagCounts.get(id) ?? 0, delta: after === null ? null : after - before,
+        rankChange: afterRank === null ? null : beforeRank - afterRank,
+      };
     });
-    // Ranks use descending positive-vote percentage and a stable ID tie-break.
-    // A humor with no retained votes has no filtered rank.
-    const beforeRanks=new Map([...base].sort((a,b)=>b.before-a.before||a.id.localeCompare(b.id)).map((s,i)=>[s.id,i+1]));
-    const afterRanks=new Map(base.filter(s=>s.after!==null).sort((a,b)=>(b.after??0)-(a.after??0)||a.id.localeCompare(b.id)).map((s,i)=>[s.id,i+1]));
-    return base.map(s=>({
-      ...s,beforeRank:beforeRanks.get(s.id)??null,afterRank:afterRanks.get(s.id)??null,
-      rankChange:beforeRanks.has(s.id)&&afterRanks.has(s.id)?(beforeRanks.get(s.id)??0)-(afterRanks.get(s.id)??0):null
-    })).sort((a,b)=>a.label.localeCompare(b.label,undefined,{numeric:true}));
-  },[analyzed,effectiveExcluded]);
+  }, [analyzed, scenarios, originalCounts, originalRanks]);
   const sortedStats=useMemo(()=>{
     const value=(row:(typeof stats)[number]):number|null=>{
       switch(comparisonSort.key){
@@ -198,11 +218,46 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
   const overallBefore=percent(analyzed.filter(isPositive).length,analyzed.length);
   const overallAfter = scenarios[0].funny;
   const exportCsv=()=>{
-    const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants"];
-    const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length].map(csvCell).join(","));
-    const url=URL.createObjectURL(new Blob([[header.join(","),...lines].join("\r\n")],{type:"text/csv;charset=utf-8"}));
-    const link=document.createElement("a");link.href=url;link.download=`study-${studyId}-humor-comparison.csv`;link.click();URL.revokeObjectURL(url);
+    const header=["caption_id","total_votes","included_votes","flagged_votes","original_positive_pct","filtered_positive_pct","difference_pp","original_rank","filtered_rank","rank_change","fast_vote_threshold_seconds","remove_high_frequency","excluded_participants","high_frequency_threshold","manual_vote_exclusions"];
+    const lines=stats.map(s=>[s.id,s.total,s.kept,s.flagged,s.before.toFixed(2),s.after?.toFixed(2)??"",s.delta?.toFixed(2)??"",s.beforeRank??"",s.afterRank??"",s.rankChange??"",seconds,String(removeBurst),excludedUsers.length,burst,excluded.length].map(csvCell).join(","));
+    downloadFile([header.join(","),...lines].join("\r\n"), `study-${studyId}-humor-comparison.csv`, "text/csv;charset=utf-8");
   };
+  async function exportSettings() {
+    setFileBusy(true);
+    setFileStatus(undefined);
+    try {
+      const snapshot = await createAuditSnapshot({ studyId, isDemo }, votes, { seconds, burst, removeBurst, excludedVotes: excluded, excludedUsers, comparisonSeconds });
+      downloadFile(JSON.stringify(snapshot, null, 2), `${isDemo ? "demo" : `study-${studyId}`}-vote-audit.json`, "application/json");
+      setFileStatus({ message: "Preview settings exported." });
+    } catch {
+      setFileStatus({ message: "Could not export preview settings. Try again.", error: true });
+    } finally {
+      setFileBusy(false);
+    }
+  }
+
+  async function importSettings(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0];
+    event.currentTarget.value = "";
+    if (!file) return;
+    setFileBusy(true);
+    setFileStatus(undefined);
+    try {
+      const restored = await restoreAuditSnapshot(await file.text(), { studyId, isDemo }, votes);
+      setSeconds(restored.seconds);
+      setComparisonSeconds(restored.comparisonSeconds ?? [0.5, 2]);
+      setBurst(restored.burst);
+      setRemoveBurst(restored.removeBurst);
+      setExcluded(restored.excludedVotes);
+      setExcludedUsers(restored.excludedUsers);
+      setPage(0);
+      setFileStatus({ message: "Preview settings restored." });
+    } catch (error) {
+      setFileStatus({ message: error instanceof Error ? error.message : "Could not restore preview settings.", error: true });
+    } finally {
+      setFileBusy(false);
+    }
+  }
   const humorLabels = useMemo(() => new Map(stats.map(row => [row.id, row.label])), [stats]);
   function viewParticipantVotes(user: string) {
     setReviewUser(user);
@@ -226,7 +281,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
     <div className="mx-auto max-w-7xl space-y-5">
       <header className="flex flex-wrap items-start justify-between gap-4">
         <div><p className="text-xs font-semibold uppercase tracking-widest text-indigo-600">Humor Study Analytics / Study {studyId}</p><h1 className="mt-1 text-3xl font-bold tracking-tight">Humor rating analysis</h1><p className="mt-1 text-sm text-slate-500">Detect suspicious voting patterns, review participants, and compare study results before and after filtering.</p></div>
-        <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800">{studyId===1?"SYNTHETIC TEST DATA":"Research study"}</span>
+        <span className="rounded-full border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-800">{isDemo?"SYNTHETIC TEST DATA":"Research study"}</span>
       </header>
       <nav className="flex flex-wrap gap-2 border-b border-slate-200 pb-3 dark:border-slate-800" aria-label="Dashboard sections">
         {([["charts","Charts & comparison"],["participants","Review participants"],["review","Review votes"],["overview","Overview"]] as const).map(([id,label])=><button key={id} onClick={()=>setTab(id)} aria-current={tab===id?"page":undefined} className={`rounded-lg px-4 py-2.5 text-sm font-semibold ${tab===id?"bg-indigo-600 text-white":"bg-white text-slate-600 dark:bg-slate-900 dark:text-slate-300"}`}>{label}</button>)}
@@ -243,7 +298,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
           </div>
           <div className="mt-6 border-t border-slate-200 pt-5 dark:border-slate-700">
             <h3 className="font-semibold">Compare response-time thresholds</h3>
-            <p className="mt-1 text-sm text-slate-500">Compare the active slider with two other cutoffs. All three use the same participant, individual vote, and high-frequency exclusions.</p>
+            <p className="mt-1 text-sm text-slate-500">Choose two cutoffs to preview. Apply one to update the slider, rankings and vote review. The previous active cutoff stays available for comparison.</p>
             <div className="mt-3 overflow-x-auto">
               <table aria-label="Response-time threshold comparison" className="w-full min-w-[480px] text-left text-sm tabular-nums">
                 <thead className="bg-slate-50 dark:bg-slate-800">
@@ -251,9 +306,9 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
                     <th scope="col" className="p-3">Measure</th>
                     <th scope="col" className="p-3 text-indigo-600 dark:text-indigo-300">Active · {seconds.toFixed(1)} s</th>
                     {comparisonSeconds.map((_, index) => <th scope="col" key={index} className="p-3">
-                      <label className="flex flex-wrap items-center gap-2">Compare {index + 1}
+                      <div className="flex flex-wrap items-center gap-2">Compare {index + 1}
                         {comparisonSelector(index, "Summary")}
-                      </label>
+                      </div>
                     </th>)}
                   </tr>
                 </thead>
@@ -262,6 +317,8 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
                     { label: "Excluded votes", values: scenarios.map(s => votes.length - s.kept) },
                     { label: "Remaining votes", values: scenarios.map(s => s.kept) },
                     { label: "Filtered funny rate", values: scenarios.map(s => s.funny) },
+                    { label: "Humors with a funny-rate change of ≥10 percentage points", values: scenarios.map(s => s.rateChanges) },
+                    { label: "Humors with a rank change of ≥10 places", values: scenarios.map(s => s.rankChanges) },
                   ].map(row => <tr key={row.label} className="border-b border-slate-100 dark:border-slate-800">
                     <th scope="row" className="p-3 font-medium">{row.label}</th>
                     {row.values.map((value, index) => <td key={index} className="p-3">{value.toLocaleString("en-US")}</td>)}
@@ -269,7 +326,23 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
                 </tbody>
               </table>
             </div>
+            <p className="mt-2 text-xs text-slate-500">Changes are measured in either direction from the unfiltered study ({originalCounts.size} humor items). Items with no remaining votes have no filtered rate or rank and are omitted from both counts.</p>
           </div>
+        </section>
+
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-semibold">Save or restore a preview</h2>
+              <p className="mt-1 max-w-2xl text-sm text-slate-500">Export the thresholds and selected exclusions. Import the JSON file to restore those settings on the same study and vote data.</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" className={button} disabled={fileBusy} onClick={exportSettings}>Export settings</button>
+              <button type="button" className={button} disabled={fileBusy} onClick={()=>importInput.current?.click()}>Import settings</button>
+              <input ref={importInput} type="file" accept=".json,application/json" hidden onChange={importSettings}/>
+            </div>
+          </div>
+          {fileStatus && <p role={fileStatus.error?"alert":"status"} className={`mt-3 text-sm ${fileStatus.error?"text-rose-700 dark:text-rose-300":"text-emerald-700 dark:text-emerald-300"}`}>{fileStatus.message}</p>}
         </section>
 
         <section id="vote-distribution" className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6">
@@ -461,7 +534,7 @@ export function RealVoteAudit({votes,studyId}:{votes:AuditVote[];studyId:number}
       </section>}
 
       {tab==="overview" && <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">{([["Total votes",votes.length],["Flagged votes",flagged.length],["Flagged participants",flaggedParticipants.length],["Excluded votes",effectiveExcluded.size],["Included votes",included.length]] as const).map(([label,n])=><div key={label} className="rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900"><p className="text-sm text-slate-500">{label}</p><p className="mt-2 text-3xl font-semibold">{n}</p></div>)}<div className="col-span-full rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900"><h2 className="font-semibold">Detection settings</h2><label className="mt-3 block text-sm">High-frequency threshold: {burst} votes in 60 seconds<input className="mt-2 block w-full accent-indigo-600" type="range" min="3" max="20" step="1" value={burst} onChange={e=>setBurst(Number(e.target.value))}/></label></div></section>}
-      <p className="pb-5 text-xs text-slate-500">All filtering, including participant exclusions, is a temporary analysis preview. Original votes remain unchanged. Flagged patterns require researcher review. {studyId===1?"All records shown here are synthetic test data.":""}</p>
+      <p className="pb-5 text-xs text-slate-500">All filtering, including participant exclusions, is a temporary analysis preview. Original votes remain unchanged. Flagged patterns require researcher review. {isDemo?"All records shown here are synthetic test data.":""}</p>
     </div>
   </main>;
 }

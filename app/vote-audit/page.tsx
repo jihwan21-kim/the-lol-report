@@ -33,5 +33,5 @@ const demoVotes:AuditVote[]=Array.from({length:10000},(_,i)=>{
 });
 
 export default function VoteAuditDemoPage(){
-  return <RealVoteAudit votes={demoVotes} studyId={1}/>;
+  return <RealVoteAudit votes={demoVotes} studyId={1} isDemo/>;
 }
