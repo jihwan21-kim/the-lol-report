@@ -7,7 +7,14 @@ import { RealVoteAudit, type AuditVote } from "@/components/real-vote-audit";
 // - 45 ordinary voters: slower, varied responses.
 // Rapid voters push some humors Up and others Down so filtering noticeably
 // changes ratings and rankings. This is NOT representative of real study data.
-const started=Date.parse("2026-10-20T14:00:00Z");
+// One seeded random session per participant preserves within-session timing.
+const firstDay = Date.parse("2026-10-10T00:00:00Z");
+const dayMs = 86_400_000;
+let seed = 20261208;
+const sessionStarts = Array.from({length: 100}, () => {
+  seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+  return firstDay + Math.floor((seed / 2 ** 32) * (60 * dayMs - 2 * 3_600_000));
+});
 const demoVotes:AuditVote[]=Array.from({length:10000},(_,i)=>{
   const person=Math.floor(i/100);
   const humor=i%100;
@@ -28,10 +35,10 @@ const demoVotes:AuditVote[]=Array.from({length:10000},(_,i)=>{
     caption:"humor-"+String(humor+1).padStart(3,"0"),
     value:positive?"funny":"not funny",
     timeMs:rapid?100+((person*71+humor*89)%900):1800+((person*79+humor*131)%9000),
-    at:new Date(started+person*18000000+humor*(rapid?1100:repetitive?12000:45000)).toISOString()
+    at:new Date(sessionStarts[person]+humor*(rapid?1100:repetitive?12000:45000)).toISOString()
   };
 });
 
 export default function VoteAuditDemoPage(){
-  return <RealVoteAudit votes={demoVotes} studyId={1}/>;
+  return <RealVoteAudit votes={demoVotes} studyId={1} isDemo/>;
 }
